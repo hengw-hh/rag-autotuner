@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.env
+data/qdrant_storage/
+data/checkpoints.sqlite*
+reports/
+configs/tuned.yaml

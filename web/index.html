@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Enterprise RAG AutoTuner — Multi-Agent Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-alt: #162033;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 24px 20px 64px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 22px;
+    }
+    h1 { margin: 0; font-size: 1.45rem; letter-spacing: -0.01em; }
+    .subtitle { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+    .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    select, input[type="text"] {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 0.9rem;
+    }
+    button {
+      border: none;
+      border-radius: 8px;
+      padding: 9px 16px;
+      font-weight: 600;
+      font-size: 0.9rem;
+      cursor: pointer;
+      transition: opacity 0.15s ease, transform 0.1s ease;
+    }
+    button:hover:not(:disabled) { opacity: 0.92; transform: translateY(-1px); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: #082f49; }
+    .btn-approve { background: var(--green); color: #052e16; }
+    .btn-reject { background: var(--red); color: #fff; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+    }
+    .badge.running { color: var(--accent); border-color: var(--accent); }
+    .badge.awaiting_approval { color: var(--amber); border-color: var(--amber); }
+    .badge.approved { color: var(--green); border-color: var(--green); }
+    .badge.rejected, .badge.failed { color: var(--red); border-color: var(--red); }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+      margin-bottom: 18px;
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 1.05rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .pipeline {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+      gap: 10px;
+    }
+    .stage {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      font-size: 0.8rem;
+      transition: all 0.2s ease;
+    }
+    .stage .name { font-weight: 700; display: block; margin-bottom: 4px; }
+    .stage .meta { color: var(--muted); font-size: 0.74rem; }
+    .stage.active { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56,189,248,0.4); }
+    .stage.done { border-color: var(--green); background: rgba(34, 197, 94, 0.08); }
+    .stage.waiting { border-color: var(--amber); background: rgba(245, 158, 11, 0.12); }
+
+    .log-box {
+      margin-top: 14px;
+      max-height: 180px;
+      overflow-y: auto;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.8rem;
+    }
+    .log-line { margin: 3px 0; color: #cbd5e1; }
+    .log-line .ts { color: var(--muted); margin-right: 8px; }
+    .log-line .node { color: var(--accent); font-weight: 600; margin-right: 6px; }
+
+    .approval-banner {
+      display: none;
+      background: linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(56, 189, 248, 0.10));
+      border: 1px solid var(--amber);
+      border-radius: 12px;
+      padding: 16px 20px;
+      margin-bottom: 18px;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .approval-banner.visible { display: flex; }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .kpi {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .kpi .label { color: var(--muted); font-size: 0.78rem; }
+    .kpi .value { font-size: 1.3rem; font-weight: 700; margin-top: 4px; }
+    .delta-pos { color: var(--green); }
+    .delta-neg { color: var(--red); }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+    }
+    th, td {
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: right;
+    }
+    th:first-child, td:first-child { text-align: left; }
+    th { color: var(--muted); font-weight: 600; }
+
+    .pill-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .pill {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 0.8rem;
+    }
+
+    details {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 10px;
+    }
+    summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+    .trace-block { margin-top: 10px; font-size: 0.85rem; }
+    .conflict-box {
+      border-left: 3px solid var(--amber);
+      background: rgba(245, 158, 11, 0.08);
+      padding: 8px 12px;
+      border-radius: 6px;
+      margin: 8px 0;
+    }
+    .badcase-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 12px;
+    }
+    .badcase-card {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 0.84rem;
+    }
+    .badcase-card .query { font-weight: 600; margin: 6px 0; }
+    .ans-diff {
+      background: #0b1220;
+      border-radius: 6px;
+      padding: 8px;
+      margin-top: 6px;
+      font-size: 0.78rem;
+      color: #cbd5e1;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Enterprise RAG AutoTuner</h1>
+        <div class="subtitle">LangGraph 多 Agent 自动调优状态机（Retrieval &amp; Grounding Specialists + Budget Arbitrator + Blind Holdout + HITL）</div>
+      </div>
+      <div class="controls">
+        <label for="maxRounds" style="color:var(--muted);font-size:0.85rem;">Max Rounds:</label>
+        <select id="maxRounds">
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="3" selected>3</option>
+        </select>
+        <button id="startBtn" class="btn-primary">启动自动调优</button>
+        <span id="statusBadge" class="badge">IDLE</span>
+      </div>
+    </header>
+
+    <div id="approvalBanner" class="approval-banner">
+      <div>
+        <strong>Human-in-the-Loop 审批挂起 (`human_approval`)</strong>
+        <div style="font-size:0.85rem;color:var(--muted);margin-top:2px;">
+          请审阅下方 Dev / Holdout 盲测对比报告与多 Agent 仲裁轨迹，确认无过拟合及护栏违约后决定是否发布 <code>configs/tuned.yaml</code>。
+        </div>
+      </div>
+      <div class="controls">
+        <input id="reviewerInput" type="text" placeholder="审批人 (e.g. sre-lead)" value="sre-reviewer" />
+        <button id="approveBtn" class="btn-approve">批准发布 (Publish)</button>
+        <button id="rejectBtn" class="btn-reject">拒绝回退 (Reject)</button>
+      </div>
+    </div>
+
+    <section class="card">
+      <h2>
+        <span>多 Agent 状态机执行进度</span>
+        <span id="threadLabel" style="font-size:0.82rem;color:var(--muted);font-family:monospace;">thread_id: -</span>
+      </h2>
+      <div class="pipeline" id="pipelineStages"></div>
+      <div class="log-box" id="eventLog">
+        <div class="log-line" style="color:var(--muted);">点击「启动自动调优」开始实时 SSE 进度推送...</div>
+      </div>
+    </section>
+
+    <div id="reportSection" class="hidden">
+      <section class="card">
+        <h2>
+          <span>Baseline vs Best 指标对比（Dev &amp; Blind Holdout）</span>
+          <span id="guardrailBadge" class="badge">Guardrail: OK</span>
+        </h2>
+        <div class="kpi-grid" id="kpiGrid"></div>
+        <table>
+          <thead>
+            <tr>
+              <th>指标</th>
+              <th>Dev Baseline</th>
+              <th>Dev Best</th>
+              <th>Dev Delta</th>
+              <th>Holdout Baseline</th>
+              <th>Holdout Best</th>
+              <th>Holdout Delta</th>
+            </tr>
+          </thead>
+          <tbody id="metricsBody"></tbody>
+        </table>
+        <div style="margin-top:14px;">
+          <div style="font-size:0.85rem;color:var(--muted);font-weight:600;">参数变更 Diff（Parameter Diff）</div>
+          <div class="pill-row" id="paramDiffs"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2><span>多 Agent 诊断与仲裁轨迹（可折叠审阅）</span></h2>
+        <div id="agentTraces"></div>
+      </section>
+
+      <section class="card">
+        <h2><span>Top 5 Bad Case 修复前后对照</span></h2>
+        <div class="badcase-grid" id="badCases"></div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    const STAGES = [
+      { id: "eval_baseline", label: "Eval Baseline", sub: "Dev 基线评测" },
+      { id: "triage_bad_cases", label: "Triage Bad Cases", sub: "故障域分流" },
+      { id: "retrieval_specialist", label: "Retrieval Agent", sub: "TERM_MISS / CHUNK" },
+      { id: "grounding_specialist", label: "Grounding Agent", sub: "NOISE / ABSTAIN" },
+      { id: "budget_arbitrator", label: "Budget Arbitrator", sub: "冲突消解与去重" },
+      { id: "run_experiment", label: "Send Experiments", sub: "并行候选验证" },
+      { id: "decide_next", label: "Decide Next", sub: "收敛 / 熔断" },
+      { id: "eval_holdout", label: "Blind Holdout", sub: "最终盲测隔离" },
+      { id: "generate_report", label: "Generate Report", sub: "对比报告生成" },
+      { id: "human_approval", label: "HITL Approval", sub: "interrupt() 挂起" },
+      { id: "publish_config", label: "Publish Config", sub: "写出 tuned.yaml" }
+    ];
+
+    let currentThreadId = null;
+    let activeEventSource = null;
+
+    function renderStages(stateMap = {}) {
+      const el = document.getElementById("pipelineStages");
+      el.innerHTML = STAGES.map(s => {
+        const st = stateMap[s.id] || "";
+        return `<div class="stage ${st}" id="stage-${s.id}">
+          <span class="name">${s.label}</span>
+          <span class="meta">${s.sub}</span>
+        </div>`;
+      }).join("");
+    }
+
+    function setStatus(status) {
+      const badge = document.getElementById("statusBadge");
+      badge.textContent = status.toUpperCase();
+      badge.className = `badge ${status}`;
+    }
+
+    function appendLog(node, text) {
+      const box = document.getElementById("eventLog");
+      const now = new Date().toLocaleTimeString();
+      const line = document.createElement("div");
+      line.className = "log-line";
+      line.innerHTML = `<span class="ts">[${now}]</span><span class="node">${node}</span>${escapeHtml(text)}`;
+      box.appendChild(line);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    }
+
+    function markStage(stageId, cls) {
+      const el = document.getElementById(`stage-${stageId}`);
+      if (el) el.className = `stage ${cls}`;
+    }
+
+    async function loadReport(threadId) {
+      const res = await fetch(`/runs/${threadId}/report`);
+      if (!res.ok) return;
+      const payload = await res.json();
+      renderReport(payload.report);
+      document.getElementById("reportSection").classList.remove("hidden");
+    }
+
+    function renderReport(report) {
+      const db = report.baseline_dev_metrics;
+      const dt = report.best_dev_metrics;
+      const hb = report.baseline_holdout_metrics;
+      const ht = report.best_holdout_metrics;
+
+      const violated = dt.guardrail_violated || ht.guardrail_violated;
+      const gb = document.getElementById("guardrailBadge");
+      gb.textContent = violated ? "Guardrail: VIOLATED" : "Guardrail: PASS";
+      gb.className = `badge ${violated ? "rejected" : "approved"}`;
+
+      document.getElementById("kpiGrid").innerHTML = `
+        <div class="kpi">
+          <div class="label">Dev Composite Score</div>
+          <div class="value">${dt.composite_score.toFixed(4)} <span class="delta-pos" style="font-size:0.85rem;">(${(dt.composite_score - db.composite_score >= 0 ? "+" : "")}${(dt.composite_score - db.composite_score).toFixed(4)})</span></div>
+        </div>
+        <div class="kpi">
+          <div class="label">Blind Holdout Score</div>
+          <div class="value">${ht.composite_score.toFixed(4)} <span class="delta-pos" style="font-size:0.85rem;">(${(ht.composite_score - hb.composite_score >= 0 ? "+" : "")}${(ht.composite_score - hb.composite_score).toFixed(4)})</span></div>
+        </div>
+        <div class="kpi">
+          <div class="label">Dev P95 Latency Delta</div>
+          <div class="value">${report.latency_delta_ms >= 0 ? "+" : ""}${report.latency_delta_ms.toFixed(1)} ms <span style="font-size:0.82rem;color:var(--muted);">(${report.latency_delta_pct >= 0 ? "+" : ""}${report.latency_delta_pct.toFixed(1)}%)</span></div>
+        </div>
+        <div class="kpi">
+          <div class="label">Dev Avg Tokens Delta</div>
+          <div class="value">${report.tokens_delta >= 0 ? "+" : ""}${report.tokens_delta.toFixed(1)} <span style="font-size:0.82rem;color:var(--muted);">(${report.tokens_delta_pct >= 0 ? "+" : ""}${report.tokens_delta_pct.toFixed(1)}%)</span></div>
+        </div>
+      `;
+
+      const rows = [
+        ["Composite Score", "composite_score", 4],
+        ["Recall@K", "recall_at_k", 4],
+        ["MRR", "mrr", 4],
+        ["Faithfulness", "faithfulness", 4],
+        ["Abstain Accuracy", "abstain_accuracy", 4],
+        ["P95 Latency (ms)", "p95_latency_ms", 2],
+        ["Avg Total Tokens", "avg_total_tokens", 1],
+      ];
+      document.getElementById("metricsBody").innerHTML = rows.map(([label, key, d]) => {
+        const dv = dt[key] - db[key];
+        const hv = ht[key] - hb[key];
+        return `<tr>
+          <td>${label}</td>
+          <td>${db[key].toFixed(d)}</td>
+          <td><strong>${dt[key].toFixed(d)}</strong></td>
+          <td>${dv >= 0 ? "+" : ""}${dv.toFixed(d)}</td>
+          <td>${hb[key].toFixed(d)}</td>
+          <td><strong>${ht[key].toFixed(d)}</strong></td>
+          <td>${hv >= 0 ? "+" : ""}${hv.toFixed(d)}</td>
+        </tr>`;
+      }).join("");
+
+      document.getElementById("paramDiffs").innerHTML = report.param_diffs.length
+        ? report.param_diffs.map(p => `<div class="pill"><strong>${escapeHtml(p.param)}</strong>: ${escapeHtml(p.baseline)} → <span style="color:var(--green)">${escapeHtml(p.best)}</span></div>`).join("")
+        : `<div class="pill">No parameter changes</div>`;
+
+      const rounds = [...new Set([
+        ...report.specialist_traces.map(t => t.round_num),
+        ...report.arbitration_traces.map(a => a.round_num),
+      ])].sort((a, b) => a - b);
+
+      document.getElementById("agentTraces").innerHTML = rounds.map(r => {
+        const specs = report.specialist_traces.filter(t => t.round_num === r);
+        const arbs = report.arbitration_traces.filter(a => a.round_num === r);
+        const summary = report.round_summaries.find(s => s.round_num === r);
+        return `<details open>
+          <summary>Round ${r} — Best Dev Score: ${summary ? summary.best_dev_score.toFixed(4) : "-"} (Candidates: ${summary ? summary.candidate_count : 0})</summary>
+          <div class="trace-block">
+            ${specs.map(s => `
+              <div style="margin-bottom:10px;">
+                <strong>${escapeHtml(s.specialist)}</strong>
+                ${s.skipped
+                  ? `<span class="badge">SKIPPED</span> ${escapeHtml(s.skip_reason)}`
+                  : `<span class="badge">tool_steps=${s.tool_steps_used}</span> ${escapeHtml(s.rationale)}
+                     <div style="color:var(--muted);margin-top:4px;">Proposed: <code>${escapeHtml(JSON.stringify(s.proposed_changes))}</code></div>
+                     <ul style="margin:4px 0 0 18px;padding:0;">
+                       ${(s.tool_calls || []).map(tc => `<li><code>${escapeHtml(tc.tool_name)}</code>: ${escapeHtml(tc.result_summary)}</li>`).join("")}
+                     </ul>`
+                }
+              </div>
+            `).join("")}
+            ${arbs.map(a => `
+              <div style="margin-top:8px;">
+                <strong>budget_arbitrator</strong>: ${escapeHtml(a.summary)}
+                ${(a.conflicts || []).map(c => `
+                  <div class="conflict-box">
+                    <strong>${escapeHtml(c.conflict_type)}</strong>: ${escapeHtml(c.description)}<br/>
+                    <span style="color:var(--muted);">Strategy: ${escapeHtml(c.resolution_strategy)}</span>
+                  </div>
+                `).join("")}
+              </div>
+            `).join("")}
+          </div>
+        </details>`;
+      }).join("");
+
+      document.getElementById("badCases").innerHTML = (report.top_bad_cases || []).map(c => `
+        <div class="badcase-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span class="badge">${escapeHtml(c.sample_id)} · ${escapeHtml(c.failure_category || "CASE")}</span>
+            <strong>${c.baseline_score.toFixed(2)} → <span class="delta-pos">${c.best_score.toFixed(2)}</span></strong>
+          </div>
+          <div class="query">${escapeHtml(c.query)}</div>
+          <div style="color:var(--muted);font-size:0.78rem;">
+            Docs: <code>${escapeHtml(JSON.stringify(c.baseline_docs))}</code> → <code>${escapeHtml(JSON.stringify(c.best_docs))}</code>
+          </div>
+          <div class="ans-diff">
+            <div><strong style="color:var(--red);">Before:</strong> ${escapeHtml(c.baseline_answer.slice(0, 170))}</div>
+            <div style="margin-top:4px;"><strong style="color:var(--green);">After:</strong> ${escapeHtml(c.best_answer.slice(0, 170))}</div>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    async function startRun() {
+      const startBtn = document.getElementById("startBtn");
+      startBtn.disabled = true;
+      document.getElementById("approvalBanner").classList.remove("visible");
+      document.getElementById("reportSection").classList.add("hidden");
+      document.getElementById("eventLog").innerHTML = "";
+      renderStages();
+      setStatus("running");
+
+      if (activeEventSource) {
+        activeEventSource.close();
+        activeEventSource = null;
+      }
+
+      const maxRounds = parseInt(document.getElementById("maxRounds").value, 10);
+      const res = await fetch("/runs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ max_rounds: maxRounds }),
+      });
+      const data = await res.json();
+      currentThreadId = data.thread_id;
+      document.getElementById("threadLabel").textContent = `thread_id: ${currentThreadId}`;
+
+      const es = new EventSource(data.stream_url);
+      activeEventSource = es;
+
+      es.addEventListener("run_started", (e) => {
+        const d = JSON.parse(e.data);
+        appendLog("workflow", `Started run ${d.thread_id} (max_rounds=${d.max_rounds})`);
+      });
+
+      es.addEventListener("node_progress", (e) => {
+        const d = JSON.parse(e.data);
+        markStage(d.node, "done");
+        appendLog(d.node, d.detail || "completed");
+      });
+
+      es.addEventListener("awaiting_approval", async (e) => {
+        const d = JSON.parse(e.data);
+        markStage("human_approval", "waiting");
+        setStatus("awaiting_approval");
+        appendLog("human_approval", `Paused at interrupt(). ${d.stop_reason || ""}`);
+        es.close();
+        await loadReport(currentThreadId);
+        document.getElementById("approvalBanner").classList.add("visible");
+        startBtn.disabled = false;
+      });
+
+      es.addEventListener("run_error", (e) => {
+        const d = JSON.parse(e.data);
+        setStatus("failed");
+        appendLog("error", d.error || "Unknown error");
+        es.close();
+        startBtn.disabled = false;
+      });
+    }
+
+    async function submitApproval(approved) {
+      if (!currentThreadId) return;
+      document.getElementById("approveBtn").disabled = true;
+      document.getElementById("rejectBtn").disabled = true;
+      const reviewer = document.getElementById("reviewerInput").value.trim() || "web-reviewer";
+
+      const res = await fetch(`/runs/${currentThreadId}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ approved, reviewer }),
+      });
+      const data = await res.json();
+      markStage("human_approval", "done");
+      markStage("publish_config", "done");
+      setStatus(data.status);
+      document.getElementById("approvalBanner").classList.remove("visible");
+      appendLog(
+        "publish_config",
+        approved
+          ? `APPROVED by ${reviewer} — published ${data.published_config_path}`
+          : `REJECTED by ${reviewer} — rolled back to baseline`
+      );
+      if (data.report) renderReport(data.report);
+      document.getElementById("approveBtn").disabled = false;
+      document.getElementById("rejectBtn").disabled = false;
+    }
+
+    document.getElementById("startBtn").addEventListener("click", startRun);
+    document.getElementById("approveBtn").addEventListener("click", () => submitApproval(true));
+    document.getElementById("rejectBtn").addEventListener("click", () => submitApproval(false));
+    renderStages();
+  </script>
+</body>
+</html>

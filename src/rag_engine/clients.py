@@ -1,0 +1,547 @@
+"""Unified OpenAI-compatible LLM, Embedding, and Rerank clients with deterministic MOCK_MODE."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+from dotenv import load_dotenv
+from openai import AsyncOpenAI, OpenAI
+
+load_dotenv()
+
+ABSTAIN_PREFIX = "Insufficient evidence in knowledge base:"
+EMBEDDING_DIM = 256
+
+_QUERY_EXPANSIONS: dict[str, str] = {
+    "sop": "Standard Operating Procedure",
+    "dr": "Disaster Recovery",
+    "hpa": "Horizontal Pod Autoscaler",
+    "vpa": "Vertical Pod Autoscaler",
+    "kms": "Key Management Service",
+    "cdc": "Change Data Capture",
+    "mtls": "mutual TLS certificate",
+    "sni": "Server Name Indication",
+    "bgp": "Border Gateway Protocol Anycast",
+    "oom": "Out Of Memory cgroup SIGKILL",
+    "pdb": "PodDisruptionBudget",
+    "rpo": "Recovery Point Objective",
+    "rto": "Recovery Time Objective",
+    "dlq": "dead-letter queue webhook_dlq",
+    "rollback": "abort undo revert failover",
+}
+
+_STOPWORDS = {
+    "the",
+    "is",
+    "are",
+    "was",
+    "were",
+    "what",
+    "which",
+    "when",
+    "where",
+    "who",
+    "why",
+    "how",
+    "does",
+    "do",
+    "did",
+    "for",
+    "and",
+    "or",
+    "of",
+    "to",
+    "in",
+    "on",
+    "at",
+    "by",
+    "with",
+    "from",
+    "as",
+    "an",
+    "a",
+    "be",
+    "this",
+    "that",
+    "it",
+    "its",
+    "we",
+    "our",
+    "should",
+    "can",
+    "must",
+    "if",
+    "not",
+    "no",
+    "after",
+    "before",
+    "during",
+    "about",
+    "into",
+    "over",
+    "under",
+}
+
+_CODE_TOKEN_RE = re.compile(r"\b[A-Z]{2,}_[A-Z0-9_]+\b")
+_WORD_RE = re.compile(r"[A-Za-z0-9_./:-]+")
+
+
+def is_mock_mode() -> bool:
+    """Return True when deterministic offline mock mode is enabled."""
+    return os.getenv("MOCK_MODE", "true").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def estimate_tokens(text: str) -> int:
+    """Deterministic lightweight token estimator (~4 chars per token)."""
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def tokenize_for_bm25(text: str) -> list[str]:
+    """Tokenize preserving technical identifiers, error codes, flags, and dotted keys."""
+    raw_tokens = _WORD_RE.findall(text.lower())
+    tokens: list[str] = []
+    for tok in raw_tokens:
+        clean = tok.strip(".,:;()[]{}\"'`")
+        if len(clean) >= 2 and clean not in _STOPWORDS:
+            tokens.append(clean)
+            # Lightweight plural normalization for plain prose words (e.g. codes -> code)
+            if (
+                clean.isalpha()
+                and len(clean) >= 5
+                and clean.endswith("s")
+                and not clean.endswith("ss")
+            ):
+                tokens.append(clean[:-1])
+            # Also split hyphenated/underscored parts for partial recall, while keeping full token
+            if "_" in clean or "-" in clean or "." in clean:
+                for part in re.split(r"[_.\-/]+", clean):
+                    if len(part) >= 2 and part not in _STOPWORDS and part != clean:
+                        tokens.append(part)
+    return tokens
+
+
+def _semantic_tokens(text: str) -> list[str]:
+    """Semantic tokenizer for mock dense vectors: captures prose concepts, dilutes exact codes."""
+    raw = re.findall(r"[a-zA-Z]{3,}", text)
+    out: list[str] = []
+    for w in raw:
+        # Real dense embeddings often under-represent rare all-caps underscore codes
+        if w.isupper() and len(w) >= 3:
+            continue
+        lw = w.lower()
+        if lw not in _STOPWORDS:
+            out.append(lw)
+    return out
+
+
+def _deterministic_embed(text: str, dim: int = EMBEDDING_DIM) -> list[float]:
+    """Produce a deterministic L2-normalized dense vector modeling coarse semantic similarity."""
+    vec = [0.0] * dim
+    tokens = _semantic_tokens(text)
+    if not tokens:
+        tokens = ["empty"]
+
+    # Coarse semantic projection (48 shared latent dimensions + light lexical projection)
+    # mirrors real bi-encoders: strong on broad topic neighborhoods, weaker on exact rare codes.
+    coarse_dim = min(48, dim)
+    for tok in tokens:
+        digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
+        c_idx = int.from_bytes(digest[:2], "little") % coarse_dim
+        c_sign = 1.0 if (digest[2] & 1) == 0 else -1.0
+        vec[c_idx] += c_sign * 1.0
+
+        if len(tok) >= 4:
+            gram = tok[:4]
+            gd = hashlib.blake2b(gram.encode("utf-8"), digest_size=4).digest()
+            gidx = coarse_dim + (int.from_bytes(gd[:2], "little") % max(1, dim - coarse_dim))
+            gsign = 1.0 if (gd[2] & 1) == 0 else -1.0
+            vec[gidx] += gsign * 0.45
+
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm == 0.0:
+        return [1.0 / math.sqrt(dim)] * dim
+    return [v / norm for v in vec]
+
+
+def _mock_rerank_score(query: str, doc_text: str) -> float:
+    """Deterministic cross-encoder simulation for exact terms, disambiguators, and completeness."""
+    q_lower = query.lower()
+    d_lower = doc_text.lower()
+
+    q_codes = {c.lower() for c in _CODE_TOKEN_RE.findall(query)}
+    q_tokens = set(tokenize_for_bm25(query))
+    d_tokens = set(tokenize_for_bm25(doc_text))
+
+    if not q_tokens:
+        return 0.0
+
+    # Weighted lexical coverage
+    overlap = q_tokens & d_tokens
+    lexical_ratio = len(overlap) / max(1, len(q_tokens))
+
+    # Exact error code / identifier bonus or penalty
+    code_bonus = 0.0
+    if q_codes:
+        matched_codes = sum(1 for code in q_codes if code in d_lower)
+        if matched_codes == len(q_codes):
+            code_bonus = 0.32
+        elif matched_codes > 0:
+            code_bonus = 0.12
+        else:
+            code_bonus = -0.18
+
+    # Version / role disambiguator checks (handles distractor pairs cleanly)
+    disambiguator_pairs = [
+        ("v2", "v3"),
+        ("producer", "consumer"),
+        ("webhook", "settlement"),
+        ("hpa", "vpa"),
+        ("horizontal", "vertical"),
+        ("fixed window", "token bucket"),
+    ]
+    disambig_adjust = 0.0
+    for left, right in disambiguator_pairs:
+        if left in q_lower and right not in q_lower:
+            if left in d_lower and right not in d_lower:
+                disambig_adjust += 0.16
+            elif right in d_lower and left not in d_lower:
+                disambig_adjust -= 0.22
+        elif right in q_lower and left not in q_lower:
+            if right in d_lower and left not in d_lower:
+                disambig_adjust += 0.16
+            elif left in d_lower and right not in d_lower:
+                disambig_adjust -= 0.22
+
+    # Step / rollback / table completeness check
+    step_bonus = 0.0
+    if "step 5" in q_lower or "rollback" in q_lower or "failback" in q_lower:
+        if "step 5" in d_lower:
+            step_bonus += 0.20
+        else:
+            step_bonus -= 0.12
+    if "step 2" in q_lower:
+        step_bonus += 0.16 if "step 2" in d_lower else -0.10
+
+    # Realistic cross-encoder noise floor (~0.19) so overly low thresholds admit false positives
+    raw_score = 0.19 + (0.68 * lexical_ratio) + code_bonus + disambig_adjust + step_bonus
+    return round(max(0.05, min(0.99, raw_score)), 4)
+
+
+@dataclass
+class CompletionOutput:
+    """Normalized LLM output with token accounting."""
+
+    text: str
+    prompt_tokens: int
+    completion_tokens: int
+
+
+class ModelClients:
+    """Single gateway for all LLM, Embedding, and Rerank calls."""
+
+    def __init__(self, mock_mode: bool | None = None) -> None:
+        self.mock_mode = is_mock_mode() if mock_mode is None else mock_mode
+        self.openai_base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+        self.openai_api_key = os.getenv("OPENAI_API_KEY", "")
+        self.llm_model = os.getenv("LLM_MODEL", "gpt-4o-mini")
+        self.embedding_model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+        self.rerank_base_url = os.getenv("RERANK_BASE_URL", self.openai_base_url)
+        self.rerank_api_key = os.getenv("RERANK_API_KEY", self.openai_api_key)
+        self.rerank_model = os.getenv("RERANK_MODEL", "bge-reranker-v2-m3")
+
+        self._sync_openai: OpenAI | None = None
+        self._async_openai: AsyncOpenAI | None = None
+
+    def _get_sync_openai(self) -> OpenAI:
+        if self._sync_openai is None:
+            self._sync_openai = OpenAI(
+                api_key=self.openai_api_key or "missing-key",
+                base_url=self.openai_base_url,
+            )
+        return self._sync_openai
+
+    def _get_async_openai(self) -> AsyncOpenAI:
+        if self._async_openai is None:
+            self._async_openai = AsyncOpenAI(
+                api_key=self.openai_api_key or "missing-key",
+                base_url=self.openai_base_url,
+            )
+        return self._async_openai
+
+    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """Embed a batch of texts into float vectors."""
+        if not texts:
+            return []
+        if self.mock_mode:
+            return [_deterministic_embed(t) for t in texts]
+
+        client = self._get_sync_openai()
+        response = client.embeddings.create(model=self.embedding_model, input=texts)
+        return [item.embedding for item in response.data]
+
+    def embed_query(self, query: str) -> list[float]:
+        """Embed a single query string."""
+        return self.embed_texts([query])[0]
+
+    def rerank(self, query: str, documents: list[str]) -> list[float]:
+        """Score each candidate document in [0.0, 1.0] for relevance to query."""
+        if not documents:
+            return []
+        if self.mock_mode:
+            return [_mock_rerank_score(query, doc) for doc in documents]
+
+        url = f"{self.rerank_base_url.rstrip('/')}/rerank"
+        headers = {
+            "Authorization": f"Bearer {self.rerank_api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": self.rerank_model,
+            "query": query,
+            "documents": documents,
+        }
+        with httpx.Client(timeout=30.0) as client:
+            resp = client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        scores = [0.0] * len(documents)
+        for item in data.get("results", []):
+            idx = int(item["index"])
+            if 0 <= idx < len(scores):
+                scores[idx] = float(item.get("relevance_score", item.get("score", 0.0)))
+        return scores
+
+    def rewrite_query(self, query: str) -> CompletionOutput:
+        """Rewrite/expand a user query to improve technical terminology recall."""
+        if self.mock_mode:
+            additions: list[str] = []
+            lower_q = query.lower()
+            for abbr, expanded in _QUERY_EXPANSIONS.items():
+                has_abbr = re.search(rf"\b{re.escape(abbr)}\b", lower_q)
+                if has_abbr and expanded.lower() not in lower_q:
+                    additions.append(expanded)
+            rewritten = query if not additions else f"{query} ({'; '.join(additions)})"
+            prompt_tokens = estimate_tokens(query) + 38
+            completion_tokens = estimate_tokens(rewritten)
+            return CompletionOutput(
+                text=rewritten,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            )
+
+        client = self._get_sync_openai()
+        system_prompt = (
+            "Rewrite the enterprise technical query to preserve exact error codes and expand "
+            "abbreviations for hybrid BM25 + vector search. Return only the rewritten query."
+        )
+        resp = client.chat.completions.create(
+            model=self.llm_model,
+            temperature=0.0,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": query},
+            ],
+        )
+        content = (resp.choices[0].message.content or query).strip()
+        usage = resp.usage
+        return CompletionOutput(
+            text=content,
+            prompt_tokens=usage.prompt_tokens if usage else estimate_tokens(query),
+            completion_tokens=usage.completion_tokens if usage else estimate_tokens(content),
+        )
+
+    def generate_answer(self, query: str, context_blocks: list[str]) -> CompletionOutput:
+        """Generate a grounded answer strictly from retrieved context blocks."""
+        joined_context = "\n\n---\n\n".join(context_blocks)
+        if self.mock_mode:
+            answer = self._mock_grounded_answer(query, context_blocks)
+            prompt_tokens = 90 + estimate_tokens(query) + estimate_tokens(joined_context)
+            completion_tokens = estimate_tokens(answer)
+            return CompletionOutput(
+                text=answer,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            )
+
+        client = self._get_sync_openai()
+        system_prompt = (
+            "You are an enterprise SRE documentation assistant. Answer strictly using the provided "
+            "context. If the context does not contain enough evidence, reply starting with "
+            f"'{ABSTAIN_PREFIX}'."
+        )
+        user_prompt = f"Context:\n{joined_context}\n\nQuestion:\n{query}"
+        resp = client.chat.completions.create(
+            model=self.llm_model,
+            temperature=0.0,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        )
+        content = (resp.choices[0].message.content or "").strip()
+        usage = resp.usage
+        return CompletionOutput(
+            text=content,
+            prompt_tokens=usage.prompt_tokens if usage else estimate_tokens(user_prompt),
+            completion_tokens=usage.completion_tokens if usage else estimate_tokens(content),
+        )
+
+    def _mock_grounded_answer(self, query: str, context_blocks: list[str]) -> str:
+        """Deterministically synthesize a grounded answer solely from the supplied context."""
+        if not context_blocks:
+            return f"{ABSTAIN_PREFIX} No relevant documentation fragments were retrieved."
+
+        q_tokens = set(tokenize_for_bm25(query))
+        q_codes = {c.lower() for c in _CODE_TOKEN_RE.findall(query)}
+
+        scored_lines: list[tuple[float, str]] = []
+        for block in context_blocks:
+            for raw_line in block.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or line.startswith("| ---"):
+                    continue
+                line_tokens = set(tokenize_for_bm25(line))
+                overlap = len(q_tokens & line_tokens)
+                code_hit = sum(1 for c in q_codes if c in line.lower())
+                score = overlap + (code_hit * 5.0)
+                if "step 5" in query.lower() and "step 5" in line.lower():
+                    score += 6.0
+                if score > 0:
+                    scored_lines.append((score, line))
+
+        scored_lines.sort(key=lambda item: item[0], reverse=True)
+        if not scored_lines:
+            # Weakly matched noise in context produces a low-grounding fallback answer
+            snippet = context_blocks[0].strip().splitlines()[0][:180]
+            return f"Based on retrieved notes: {snippet}"
+
+        selected: list[str] = []
+        seen: set[str] = set()
+        for _, line in scored_lines[:3]:
+            if line not in seen:
+                seen.add(line)
+                selected.append(line)
+        return "Based on the enterprise documentation: " + " ".join(selected)
+
+    async def judge_faithfulness(
+        self,
+        query: str,
+        answer: str,
+        context_blocks: list[str],
+        is_unanswerable: bool = False,
+        abstained: bool = False,
+    ) -> float:
+        """Asynchronously score answer faithfulness in [0.0, 1.0]."""
+        if self.mock_mode:
+            return self._mock_judge_faithfulness(
+                query=query,
+                answer=answer,
+                context_blocks=context_blocks,
+                is_unanswerable=is_unanswerable,
+                abstained=abstained,
+            )
+
+        client = self._get_async_openai()
+        context_text = "\n\n".join(context_blocks)
+        prompt = (
+            "Rate how faithfully the Answer is supported by the Context on a 0.0 to 1.0 scale. "
+            'Return strictly JSON: {"faithfulness": <float>}.\n\n'
+            f"Query: {query}\nContext:\n{context_text}\nAnswer:\n{answer}"
+        )
+        resp = await client.chat.completions.create(
+            model=self.llm_model,
+            temperature=0.0,
+            response_format={"type": "json_object"},
+            messages=[{"role": "user", "content": prompt}],
+        )
+        raw = resp.choices[0].message.content or "{}"
+        try:
+            score = float(json.loads(raw).get("faithfulness", 0.5))
+        except (ValueError, TypeError, json.JSONDecodeError):
+            score = 0.5
+        return max(0.0, min(1.0, score))
+
+    @staticmethod
+    def _mock_judge_faithfulness(
+        query: str,
+        answer: str,
+        context_blocks: list[str],
+        is_unanswerable: bool,
+        abstained: bool,
+    ) -> float:
+        """Deterministic faithfulness scorer aligned with abstention and context grounding."""
+        if is_unanswerable:
+            return 1.0 if abstained else 0.15
+        if abstained:
+            return 0.25
+        if not context_blocks or not answer.strip():
+            return 0.0
+
+        ans_tokens = set(tokenize_for_bm25(answer))
+        ctx_tokens = set(tokenize_for_bm25(" ".join(context_blocks)))
+        q_tokens = set(tokenize_for_bm25(query))
+
+        if not ans_tokens:
+            return 0.0
+
+        # Grounding ratio: fraction of answer tokens supported by retrieved context
+        grounding_ratio = len(ans_tokens & ctx_tokens) / max(1, len(ans_tokens))
+        # Relevance ratio: does the answer actually address query terms?
+        query_coverage = len(ans_tokens & q_tokens) / max(1, len(q_tokens))
+
+        # Penalize if specific error code in query is missing from answer
+        q_codes = {c.lower() for c in _CODE_TOKEN_RE.findall(query)}
+        code_penalty = 0.0
+        if q_codes and not all(c in answer.lower() for c in q_codes):
+            code_penalty = 0.35
+
+        # Penalize if query asks for Step 5 / rollback and answer lacks Step 5 evidence
+        step_penalty = 0.0
+        if "step 5" in query.lower() and "step 5" not in answer.lower():
+            step_penalty = 0.30
+
+        # Penalize noisy multi-chunk distraction when irrelevant blocks crowd context
+        block_relevances = [_mock_rerank_score(query, blk) for blk in context_blocks]
+        low_rel_count = sum(1 for s in block_relevances if s < 0.35)
+        noise_penalty = 0.06 * low_rel_count
+
+        score = (0.55 * grounding_ratio) + (0.45 * min(1.0, query_coverage * 1.45))
+        score = score - code_penalty - step_penalty - noise_penalty
+        return round(max(0.0, min(1.0, score)), 4)
+
+    def structured_chat(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+        """Generic JSON-mode LLM call for real-mode multi-agent reasoning."""
+        if self.mock_mode:
+            return {}
+        client = self._get_sync_openai()
+        resp = client.chat.completions.create(
+            model=self.llm_model,
+            temperature=0.0,
+            response_format={"type": "json_object"},
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        )
+        raw = resp.choices[0].message.content or "{}"
+        return json.loads(raw)
+
+
+_DEFAULT_CLIENTS: dict[bool, ModelClients] = {}
+
+
+def get_model_clients(mock_mode: bool | None = None) -> ModelClients:
+    """Return a cached ModelClients instance for the active mode."""
+    resolved = is_mock_mode() if mock_mode is None else mock_mode
+    if resolved not in _DEFAULT_CLIENTS:
+        _DEFAULT_CLIENTS[resolved] = ModelClients(mock_mode=resolved)
+    return _DEFAULT_CLIENTS[resolved]

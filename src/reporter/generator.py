@@ -1,0 +1,251 @@
+"""Markdown & JSON comparison report generator with Multi-Agent Diagnosis & Arbitration Trace."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+from src.schemas.config import RAGConfig
+from src.schemas.eval import EvalMetrics, SampleEvalResult
+from src.schemas.report import (
+    ArbitrationTraceEntry,
+    BadCaseComparison,
+    ComparisonReport,
+    ParamDiff,
+    RoundSummary,
+    SpecialistTraceEntry,
+)
+
+
+def _pct_delta(base: float, new: float) -> float:
+    if base == 0:
+        return 0.0
+    return round(((new - base) / base) * 100.0, 2)
+
+
+def build_comparison_report(
+    thread_id: str,
+    baseline_config: RAGConfig,
+    best_config: RAGConfig,
+    baseline_dev_metrics: EvalMetrics,
+    best_dev_metrics: EvalMetrics,
+    baseline_holdout_metrics: EvalMetrics,
+    best_holdout_metrics: EvalMetrics,
+    baseline_dev_samples: list[SampleEvalResult],
+    best_dev_samples: list[SampleEvalResult],
+    round_summaries: list[RoundSummary],
+    specialist_traces: list[SpecialistTraceEntry],
+    arbitration_traces: list[ArbitrationTraceEntry],
+    stop_reason: str = "",
+    approval_status: str = "pending",
+) -> ComparisonReport:
+    """Assemble the strongly-typed ComparisonReport model."""
+    base_dict = baseline_config.normalized_dict()
+    best_dict = best_config.normalized_dict()
+    diffs = [
+        ParamDiff(param=k, baseline=base_dict[k], best=best_dict[k])
+        for k in base_dict
+        if base_dict[k] != best_dict[k]
+    ]
+
+    best_by_id = {s.sample_id: s for s in best_dev_samples}
+    bad_case_pairs: list[BadCaseComparison] = []
+    for base_s in baseline_dev_samples:
+        best_s = best_by_id.get(base_s.sample_id)
+        if best_s is None:
+            continue
+        if base_s.failure_category is not None or best_s.sample_score != base_s.sample_score:
+            bad_case_pairs.append(
+                BadCaseComparison(
+                    sample_id=base_s.sample_id,
+                    query=base_s.query,
+                    failure_category=base_s.failure_category,
+                    baseline_score=base_s.sample_score,
+                    best_score=best_s.sample_score,
+                    baseline_answer=base_s.answer,
+                    best_answer=best_s.answer,
+                    baseline_docs=list(base_s.retrieved_doc_ids),
+                    best_docs=list(best_s.retrieved_doc_ids),
+                    expected_docs=list(base_s.expected_doc_ids),
+                )
+            )
+
+    bad_case_pairs.sort(
+        key=lambda item: (item.best_score - item.baseline_score, -item.baseline_score),
+        reverse=True,
+    )
+
+    lat_delta_ms = round(
+        best_dev_metrics.p95_latency_ms - baseline_dev_metrics.p95_latency_ms, 2
+    )
+    lat_delta_pct = _pct_delta(
+        baseline_dev_metrics.p95_latency_ms, best_dev_metrics.p95_latency_ms
+    )
+    tok_delta = round(
+        best_dev_metrics.avg_total_tokens - baseline_dev_metrics.avg_total_tokens, 2
+    )
+    tok_delta_pct = _pct_delta(
+        baseline_dev_metrics.avg_total_tokens, best_dev_metrics.avg_total_tokens
+    )
+
+    return ComparisonReport(
+        thread_id=thread_id,
+        generated_at=datetime.now(UTC).isoformat(),
+        baseline_config=baseline_config,
+        best_config=best_config,
+        param_diffs=diffs,
+        baseline_dev_metrics=baseline_dev_metrics,
+        best_dev_metrics=best_dev_metrics,
+        baseline_holdout_metrics=baseline_holdout_metrics,
+        best_holdout_metrics=best_holdout_metrics,
+        latency_delta_ms=lat_delta_ms,
+        latency_delta_pct=lat_delta_pct,
+        tokens_delta=tok_delta,
+        tokens_delta_pct=tok_delta_pct,
+        top_bad_cases=bad_case_pairs[:5],
+        round_summaries=round_summaries,
+        specialist_traces=specialist_traces,
+        arbitration_traces=arbitration_traces,
+        approval_status=approval_status,  # type: ignore[arg-type]
+        stop_reason=stop_reason,
+    )
+
+
+def render_markdown_report(report: ComparisonReport) -> str:
+    """Render a comprehensive Markdown report with metrics, diffs, bad cases, and agent trace."""
+    lines: list[str] = [
+        f"# Enterprise RAG AutoTuner 对比报告 (`{report.thread_id}`)",
+        "",
+        f"- **生成时间**: `{report.generated_at}`",
+        f"- **审批状态**: `{report.approval_status}`",
+        f"- **停止原因**: {report.stop_reason or 'Completed'}",
+        "",
+        "## 1. Baseline vs Best 指标对比（Dev & Holdout 盲测）",
+        "",
+        "| 指标 | Dev Baseline | Dev Best | Dev Delta | Holdout Baseline | Holdout Best | Holdout Delta |",  # noqa: E501
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+
+    metric_rows = [
+        ("Composite Score", "composite_score", ".4f"),
+        ("Recall@K", "recall_at_k", ".4f"),
+        ("MRR", "mrr", ".4f"),
+        ("Faithfulness", "faithfulness", ".4f"),
+        ("Abstain Accuracy", "abstain_accuracy", ".4f"),
+        ("P95 Latency (ms)", "p95_latency_ms", ".2f"),
+        ("Avg Total Tokens", "avg_total_tokens", ".1f"),
+    ]
+    for label, field, fmt in metric_rows:
+        db = float(getattr(report.baseline_dev_metrics, field))
+        dt = float(getattr(report.best_dev_metrics, field))
+        hb = float(getattr(report.baseline_holdout_metrics, field))
+        ht = float(getattr(report.best_holdout_metrics, field))
+        lines.append(
+            f"| {label} | {db:{fmt}} | {dt:{fmt}} | {dt - db:+{fmt}} | "
+            f"{hb:{fmt}} | {ht:{fmt}} | {ht - hb:+{fmt}} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            f"- **Dev 延迟变化**: `{report.latency_delta_ms:+.2f} ms` (`{report.latency_delta_pct:+.2f}%`)",  # noqa: E501
+            f"- **Dev Token 变化**: `{report.tokens_delta:+.2f}` (`{report.tokens_delta_pct:+.2f}%`)",  # noqa: E501
+            f"- **护栏违约状态**: Dev=`{report.best_dev_metrics.guardrail_violated}`, "
+            f"Holdout=`{report.best_holdout_metrics.guardrail_violated}`",
+            "",
+            "## 2. 参数变更明细（Parameter Diff）",
+            "",
+        ]
+    )
+
+    if report.param_diffs:
+        lines.extend(["| 参数 | Baseline | Best |", "| --- | --- | --- |"])
+        for diff in report.param_diffs:
+            lines.append(f"| `{diff.param}` | `{diff.baseline}` | `{diff.best}` |")
+    else:
+        lines.append("_无参数变更（保持 Baseline 配置）。_")
+
+    lines.extend(["", "## 3. Top 5 Bad Case 修复前后对照", ""])
+    if report.top_bad_cases:
+        for idx, case in enumerate(report.top_bad_cases, start=1):
+            cat = case.failure_category.value if case.failure_category else "N/A"
+            lines.extend(
+                [
+                    f"### {idx}. `{case.sample_id}` ({cat}) — Score `{case.baseline_score:.2f}` → `{case.best_score:.2f}`",  # noqa: E501
+                    f"- **Query**: {case.query}",
+                    f"- **Expected Docs**: `{case.expected_docs}`",
+                    f"- **Docs Before → After**: `{case.baseline_docs}` → `{case.best_docs}`",
+                    f"- **Baseline Answer**: {case.baseline_answer[:220]}",
+                    f"- **Best Answer**: {case.best_answer[:220]}",
+                    "",
+                ]
+            )
+    else:
+        lines.append("_未发现需要对比的 Bad Case。_")
+
+    lines.extend(["## 4. 多 Agent 诊断与仲裁轨迹", ""])
+    rounds = sorted(
+        {
+            *(t.round_num for t in report.specialist_traces),
+            *(a.round_num for a in report.arbitration_traces),
+            *(r.round_num for r in report.round_summaries),
+        }
+    )
+    for rnum in rounds:
+        lines.append(f"### Round {rnum}")
+        for trace in [t for t in report.specialist_traces if t.round_num == rnum]:
+            if trace.skipped:
+                lines.append(
+                    f"- **{trace.specialist}** (SKIPPED): {trace.skip_reason}"
+                )
+            else:
+                lines.append(
+                    f"- **{trace.specialist}** (tool_steps={trace.tool_steps_used}, "
+                    f"confidence={trace.confidence:.2f}): {trace.rationale}"
+                )
+                lines.append(f"  - Proposed Changes: `{trace.proposed_changes}`")
+                for tc in trace.tool_calls:
+                    lines.append(
+                        f"  - Tool Step {tc.get('step')}: `{tc.get('tool_name')}` → "
+                        f"{tc.get('result_summary')}"
+                    )
+
+        for arb in [a for a in report.arbitration_traces if a.round_num == rnum]:
+            lines.append(f"- **budget_arbitrator**: {arb.summary}")
+            for conflict in arb.conflicts:
+                lines.append(
+                    f"  - Conflict `{conflict.get('conflict_type')}`: "
+                    f"{conflict.get('description')} → Strategy: {conflict.get('resolution_strategy')}"  # noqa: E501
+                )
+            for cand in arb.selected_candidates:
+                lines.append(
+                    f"  - Candidate `{cand.get('label')}` ({cand.get('strategy')}): "
+                    f"`{cand.get('config')}`"
+                )
+
+        for summary in [s for s in report.round_summaries if s.round_num == rnum]:
+            lines.append(
+                f"- **Round Outcome**: candidates={summary.candidate_count}, "
+                f"best_dev_score=`{summary.best_dev_score:.4f}`, improved=`{summary.improved}`"
+            )
+        lines.append("")
+
+    return "\n".join(lines).strip() + "\n"
+
+
+def write_report_files(
+    report: ComparisonReport,
+    report_dir: Path = Path("reports"),
+) -> tuple[Path, Path]:
+    """Persist ComparisonReport as both JSON and Markdown under report_dir."""
+    report_dir.mkdir(parents=True, exist_ok=True)
+    json_path = report_dir / f"{report.thread_id}.json"
+    md_path = report_dir / f"{report.thread_id}.md"
+
+    json_path.write_text(
+        json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    md_path.write_text(render_markdown_report(report), encoding="utf-8")
+    return json_path, md_path

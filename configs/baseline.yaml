@@ -1,0 +1,8 @@
+index_profile: chunk_512
+bm25_weight: 0.05
+vector_weight: 0.95
+recall_top_k: 5
+rerank_top_k: 5
+rerank_threshold: 0.15
+enable_query_rewrite: false
+max_context_tokens: 700
