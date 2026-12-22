@@ -18,6 +18,8 @@ from src.graph.workflow import (  # noqa: E402
     build_initial_state,
     create_sqlite_checkpointer,
 )
+from src.rag_engine.clients import is_mock_mode  # noqa: E402
+from src.rag_engine.usage import UsageTracker, usage_scope  # noqa: E402
 from src.schemas.config import RAGConfig  # noqa: E402
 
 
@@ -56,11 +58,19 @@ def main() -> int:
     config = {"configurable": {"thread_id": args.thread_id}}
 
     print(f"[RAG AutoTuner] Starting run thread_id={args.thread_id} (max_rounds={args.max_rounds})")
-    workflow.invoke(initial_state, config=config)
+    tracker = UsageTracker(mock_mode=is_mock_mode())
+    with usage_scope(tracker):
+        workflow.invoke(initial_state, config=config)
 
+    usage = tracker.summary()
     snapshot = workflow.get_state(config)
     values = snapshot.values
     print(f"[RAG AutoTuner] Paused at HITL approval. Stop reason: {values.get('stop_reason')}")
+    print(
+        f"[RAG AutoTuner] API calls={usage.total_calls}, tokens={usage.total_tokens} "
+        f"(est=${usage.estimated_cost_usd:.4f} / ¥{usage.estimated_cost_cny:.3f}, "
+        f"actual=${usage.actual_cost_usd:.4f})"
+    )
     print(f"[RAG AutoTuner] Report MD:   {values.get('report_md_path')}")
     print(f"[RAG AutoTuner] Report JSON: {values.get('report_json_path')}")
 

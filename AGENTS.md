@@ -23,3 +23,11 @@
 ## 5. Deterministic Verification Gate
 - Every milestone MUST pass `bash scripts/verify.sh [target_tests]` before moving forward.
 - Never weaken assertions, skip failing tests, or relax schema bounds to make checks pass.
+
+## 6. Release, PR, and Documentation Discipline
+- Develop and verify changes locally first, then present results for user review before pushing to GitHub or any remote.
+- Every commit and PR MUST include clear change details; any new feature or major architectural change MUST update `README.md` in the same change.
+
+## 7. Secret & Privacy Leak Redline
+- NEVER commit or push real API keys, tokens, private keys, `.env` files, or local machine user paths (`C:\Users\<user>`, `/Users/<user>`, `/home/<user>`).
+- `scripts/verify.sh` enforces static secret and privacy scanning across all tracked and non-ignored files on every verification run.

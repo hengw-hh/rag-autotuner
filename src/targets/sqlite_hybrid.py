@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import hashlib
 import json
 import os
@@ -20,8 +21,14 @@ import httpx
 import numpy as np
 
 from src.evaluator.judge import FaithfulnessJudge, JudgeItem
-from src.rag_engine.clients import ABSTAIN_PREFIX, ModelClients, get_model_clients
+from src.rag_engine.clients import (
+    ABSTAIN_PREFIX,
+    ModelClients,
+    estimate_tokens,
+    get_model_clients,
+)
 from src.rag_engine.pipeline import ABSTAIN_MESSAGE
+from src.rag_engine.usage import record_usage
 from src.targets.base import (
     ExternalEvalMetrics,
     ExternalFailureCategory,
@@ -192,8 +199,9 @@ def judge_external_traces(
     except RuntimeError:
         scores = asyncio.run(coro)
     else:
+        ctx = contextvars.copy_context()
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            scores = pool.submit(asyncio.run, coro).result()
+            scores = pool.submit(ctx.run, asyncio.run, coro).result()
 
     updated: list[ExternalQueryTrace] = []
     for trace, faith in zip(traces, scores, strict=True):
@@ -507,6 +515,14 @@ class SqliteHybridTarget(ExternalTargetAdapter):
                 timeout=90.0,
             )
             resp.raise_for_status()
+            est_tok = sum(estimate_tokens(q) for q in missing)
+            usage_obj = resp.json().get("usage") or {}
+            used_tok = int(usage_obj.get("prompt_tokens") or est_tok)
+            is_local = (
+                "127.0.0.1" in self.embedding_base_url.lower()
+                or "localhost" in self.embedding_base_url.lower()
+            )
+            record_usage("embedding", calls=1, prompt_tokens=used_tok, is_local=is_local)
             per_ms = round(((time.perf_counter() - t0) * 1000.0) / max(1, len(missing)), 2)
             ordered = sorted(resp.json()["data"], key=lambda x: int(x.get("index", 0)))
             with self._lock:

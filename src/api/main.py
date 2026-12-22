@@ -25,6 +25,7 @@ from src.graph.workflow import (
     create_sqlite_checkpointer,
 )
 from src.rag_engine.clients import is_mock_mode
+from src.rag_engine.usage import UsageTracker, usage_scope
 from src.reporter.generator import render_markdown_report
 from src.schemas.config import RAGConfig
 from src.schemas.report import ComparisonReport
@@ -96,6 +97,9 @@ class RunRecord:
     apply_result: dict[str, Any] | None = None
     report_data: dict[str, Any] | None = None
     report_extras: dict[str, Any] | None = None
+    usage_tracker: UsageTracker = field(
+        default_factory=lambda: UsageTracker(mock_mode=is_mock_mode())
+    )
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -308,19 +312,24 @@ class RunManager:
     def _execute_until_interrupt(self, record: RunRecord, initial_state: dict[str, Any]) -> None:
         config = {"configurable": {"thread_id": record.thread_id}}
         try:
-            for chunk in record.workflow.stream(
-                initial_state, config=config, stream_mode="updates"
-            ):
-                for node_name, update in chunk.items():
-                    if node_name == "__interrupt__":
-                        continue
-                    summary = self._summarize_node_output(node_name, update)
-                    self._append_event(record, "node_progress", summary)
+            with usage_scope(record.usage_tracker):
+                for chunk in record.workflow.stream(
+                    initial_state, config=config, stream_mode="updates"
+                ):
+                    for node_name, update in chunk.items():
+                        if node_name == "__interrupt__":
+                            continue
+                        summary = self._summarize_node_output(node_name, update)
+                        self._append_event(record, "node_progress", summary)
 
             snapshot = record.workflow.get_state(config)
             values = snapshot.values
+            usage_summary = record.usage_tracker.summary().model_dump(mode="json")
             with record.lock:
-                record.report_data = values.get("report_data")
+                rep_data = values.get("report_data")
+                if isinstance(rep_data, dict):
+                    rep_data = {**rep_data, "usage_summary": usage_summary}
+                record.report_data = rep_data
                 record.report_extras = values.get("report_extras")
                 if values.get("best_config"):
                     self._latest_best_by_target[record.target_id] = dict(values["best_config"])
@@ -344,6 +353,7 @@ class RunManager:
                         "best_holdout_score": (values.get("best_holdout_metrics") or {}).get(
                             "composite_score"
                         ),
+                        "usage": usage_summary,
                     },
                 )
         except Exception as exc:  # pragma: no cover - defensive runtime capture
@@ -440,6 +450,7 @@ class RunManager:
             "status": status,
             "report": report_data,
             "extras": extras or {},
+            "usage": record.usage_tracker.summary().model_dump(mode="json"),
             "apply_result": apply_result,
         }
 

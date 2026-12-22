@@ -14,6 +14,7 @@ from src.graph.subgraphs.grounding_specialist import (
     run_grounding_specialist,
 )
 from src.graph.subgraphs.retrieval_specialist import run_retrieval_specialist
+from src.rag_engine.usage import get_active_tracker
 from src.reporter.generator import build_comparison_report, write_report_files
 from src.schemas.config import RAGConfig
 from src.schemas.eval import EvalMetrics, FailureCategory, SampleEvalResult
@@ -361,6 +362,8 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
 
     def generate_report(state: dict[str, Any]) -> dict[str, Any]:
         """Generate JSON & Markdown comparison reports including multi-agent audit trace."""
+        tracker = get_active_tracker()
+        usage_dict = tracker.summary().model_dump(mode="json") if tracker is not None else None
         report = build_comparison_report(
             thread_id=state["thread_id"],
             baseline_config=RAGConfig.model_validate(state["baseline_config"]),
@@ -386,6 +389,7 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
             ],
             stop_reason=str(state.get("stop_reason", "")),
             approval_status="pending",
+            usage_summary=usage_dict,
         )
         json_path, md_path = write_report_files(report, Path(state.get("report_dir", "reports")))
         return {

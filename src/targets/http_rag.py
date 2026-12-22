@@ -11,7 +11,13 @@ from typing import Any
 import httpx
 
 from src.evaluator.judge import FaithfulnessJudge
-from src.rag_engine.clients import ABSTAIN_PREFIX, ModelClients, get_model_clients
+from src.rag_engine.clients import (
+    ABSTAIN_PREFIX,
+    ModelClients,
+    estimate_tokens,
+    get_model_clients,
+)
+from src.rag_engine.usage import record_usage
 from src.targets.base import (
     ExternalEvalMetrics,
     ExternalQuerySample,
@@ -143,6 +149,17 @@ class HttpRagTarget(ExternalTargetAdapter):
         resp.raise_for_status()
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         data = resp.json()
+        is_local = (
+            "127.0.0.1" in self.query_url.lower()
+            or "localhost" in self.query_url.lower()
+            or ".local" in self.query_url.lower()
+        )
+        record_usage(
+            "external_http_query",
+            calls=1,
+            prompt_tokens=estimate_tokens(query),
+            is_local=is_local,
+        )
 
         def _parse_hits(raw_list: list[dict[str, Any]]) -> list[TargetQueryHit]:
             out: list[TargetQueryHit] = []

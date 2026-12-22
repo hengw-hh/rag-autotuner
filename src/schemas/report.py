@@ -89,5 +89,6 @@ class ComparisonReport(BaseModel):
     round_summaries: list[RoundSummary] = Field(default_factory=list)
     specialist_traces: list[SpecialistTraceEntry] = Field(default_factory=list)
     arbitration_traces: list[ArbitrationTraceEntry] = Field(default_factory=list)
+    usage_summary: dict[str, Any] | None = None
     approval_status: Literal["pending", "approved", "rejected"] = "pending"
     stop_reason: str = ""

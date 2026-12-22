@@ -39,6 +39,7 @@ def build_comparison_report(
     arbitration_traces: list[ArbitrationTraceEntry],
     stop_reason: str = "",
     approval_status: str = "pending",
+    usage_summary: dict[str, object] | None = None,
 ) -> ComparisonReport:
     """Assemble the strongly-typed ComparisonReport model."""
     base_dict = baseline_config.normalized_dict()
@@ -76,15 +77,9 @@ def build_comparison_report(
         reverse=True,
     )
 
-    lat_delta_ms = round(
-        best_dev_metrics.p95_latency_ms - baseline_dev_metrics.p95_latency_ms, 2
-    )
-    lat_delta_pct = _pct_delta(
-        baseline_dev_metrics.p95_latency_ms, best_dev_metrics.p95_latency_ms
-    )
-    tok_delta = round(
-        best_dev_metrics.avg_total_tokens - baseline_dev_metrics.avg_total_tokens, 2
-    )
+    lat_delta_ms = round(best_dev_metrics.p95_latency_ms - baseline_dev_metrics.p95_latency_ms, 2)
+    lat_delta_pct = _pct_delta(baseline_dev_metrics.p95_latency_ms, best_dev_metrics.p95_latency_ms)
+    tok_delta = round(best_dev_metrics.avg_total_tokens - baseline_dev_metrics.avg_total_tokens, 2)
     tok_delta_pct = _pct_delta(
         baseline_dev_metrics.avg_total_tokens, best_dev_metrics.avg_total_tokens
     )
@@ -107,6 +102,7 @@ def build_comparison_report(
         round_summaries=round_summaries,
         specialist_traces=specialist_traces,
         arbitration_traces=arbitration_traces,
+        usage_summary=dict(usage_summary) if usage_summary else None,
         approval_status=approval_status,  # type: ignore[arg-type]
         stop_reason=stop_reason,
     )
@@ -196,9 +192,7 @@ def render_markdown_report(report: ComparisonReport) -> str:
         lines.append(f"### Round {rnum}")
         for trace in [t for t in report.specialist_traces if t.round_num == rnum]:
             if trace.skipped:
-                lines.append(
-                    f"- **{trace.specialist}** (SKIPPED): {trace.skip_reason}"
-                )
+                lines.append(f"- **{trace.specialist}** (SKIPPED): {trace.skip_reason}")
             else:
                 lines.append(
                     f"- **{trace.specialist}** (tool_steps={trace.tool_steps_used}, "
@@ -228,6 +222,34 @@ def render_markdown_report(report: ComparisonReport) -> str:
             lines.append(
                 f"- **Round Outcome**: candidates={summary.candidate_count}, "
                 f"best_dev_score=`{summary.best_dev_score:.4f}`, improved=`{summary.improved}`"
+            )
+        lines.append("")
+
+    if report.usage_summary:
+        u = report.usage_summary
+        lines.extend(
+            [
+                "## 5. 本次审查 API 与 Token 消耗账单",
+                "",
+                f"- **计费说明**: {u.get('pricing_note', '')}",
+                f"- **总调用次数**: `{u.get('total_calls', 0)}` | "
+                f"**总 Tokens**: `{u.get('total_tokens', 0)}` "
+                f"(`{u.get('total_prompt_tokens', 0)}` in / "
+                f"`{u.get('total_completion_tokens', 0)}` out)",
+                f"- **参考估算费用**: `${float(u.get('estimated_cost_usd', 0.0)):.4f}` "
+                f"(`¥{float(u.get('estimated_cost_cny', 0.0)):.3f}`) | "
+                f"**实际云端支出**: `${float(u.get('actual_cost_usd', 0.0)):.4f}`",
+                "",
+                "| API 类别 | 调用次数 | Input Tokens | Output Tokens | Total Tokens | 占比 | 参考估算 (USD) |",  # noqa: E501
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for row in u.get("breakdown", []):
+            lines.append(
+                f"| {row.get('label', row.get('category'))} | {row.get('calls', 0)} | "
+                f"{row.get('prompt_tokens', 0)} | {row.get('completion_tokens', 0)} | "
+                f"{row.get('total_tokens', 0)} | {float(row.get('token_share_pct', 0.0)):.1f}% | "
+                f"${float(row.get('estimated_cost_usd', 0.0)):.5f} |"
             )
         lines.append("")
 

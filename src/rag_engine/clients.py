@@ -14,6 +14,8 @@ import httpx
 from dotenv import load_dotenv
 from openai import AsyncOpenAI, OpenAI
 
+from src.rag_engine.usage import record_usage
+
 load_dotenv()
 
 ABSTAIN_PREFIX = "Insufficient evidence in knowledge base:"
@@ -277,15 +279,29 @@ class ModelClients:
             )
         return self._async_openai
 
+    def _is_local_url(self, url: str) -> bool:
+        low = url.lower()
+        return "127.0.0.1" in low or "localhost" in low
+
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """Embed a batch of texts into float vectors."""
         if not texts:
             return []
+        est_tokens = sum(estimate_tokens(t) for t in texts)
         if self.mock_mode:
+            record_usage("embedding", calls=1, prompt_tokens=est_tokens, is_local=True)
             return [_deterministic_embed(t) for t in texts]
 
         client = self._get_sync_openai()
         response = client.embeddings.create(model=self.embedding_model, input=texts)
+        usage = getattr(response, "usage", None)
+        used_tokens = int(getattr(usage, "prompt_tokens", 0) or est_tokens)
+        record_usage(
+            "embedding",
+            calls=1,
+            prompt_tokens=used_tokens,
+            is_local=self._is_local_url(self.openai_base_url),
+        )
         return [item.embedding for item in response.data]
 
     def embed_query(self, query: str) -> list[float]:
@@ -296,7 +312,9 @@ class ModelClients:
         """Score each candidate document in [0.0, 1.0] for relevance to query."""
         if not documents:
             return []
+        est_tokens = estimate_tokens(query) + sum(estimate_tokens(d) for d in documents)
         if self.mock_mode:
+            record_usage("rerank", calls=1, prompt_tokens=est_tokens, is_local=True)
             return [_mock_rerank_score(query, doc) for doc in documents]
 
         url = f"{self.rerank_base_url.rstrip('/')}/rerank"
@@ -313,6 +331,12 @@ class ModelClients:
             resp = client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
+        record_usage(
+            "rerank",
+            calls=1,
+            prompt_tokens=est_tokens,
+            is_local=self._is_local_url(self.rerank_base_url),
+        )
         scores = [0.0] * len(documents)
         for item in data.get("results", []):
             idx = int(item["index"])
@@ -332,6 +356,13 @@ class ModelClients:
             rewritten = query if not additions else f"{query} ({'; '.join(additions)})"
             prompt_tokens = estimate_tokens(query) + 38
             completion_tokens = estimate_tokens(rewritten)
+            record_usage(
+                "query_rewrite",
+                calls=1,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                is_local=True,
+            )
             return CompletionOutput(
                 text=rewritten,
                 prompt_tokens=prompt_tokens,
@@ -353,10 +384,19 @@ class ModelClients:
         )
         content = (resp.choices[0].message.content or query).strip()
         usage = resp.usage
+        p_tok = usage.prompt_tokens if usage else estimate_tokens(query)
+        c_tok = usage.completion_tokens if usage else estimate_tokens(content)
+        record_usage(
+            "query_rewrite",
+            calls=1,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            is_local=self._is_local_url(self.openai_base_url),
+        )
         return CompletionOutput(
             text=content,
-            prompt_tokens=usage.prompt_tokens if usage else estimate_tokens(query),
-            completion_tokens=usage.completion_tokens if usage else estimate_tokens(content),
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
         )
 
     def generate_answer(self, query: str, context_blocks: list[str]) -> CompletionOutput:
@@ -366,6 +406,13 @@ class ModelClients:
             answer = self._mock_grounded_answer(query, context_blocks)
             prompt_tokens = 90 + estimate_tokens(query) + estimate_tokens(joined_context)
             completion_tokens = estimate_tokens(answer)
+            record_usage(
+                "rag_generation",
+                calls=1,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                is_local=True,
+            )
             return CompletionOutput(
                 text=answer,
                 prompt_tokens=prompt_tokens,
@@ -389,10 +436,19 @@ class ModelClients:
         )
         content = (resp.choices[0].message.content or "").strip()
         usage = resp.usage
+        p_tok = usage.prompt_tokens if usage else estimate_tokens(user_prompt)
+        c_tok = usage.completion_tokens if usage else estimate_tokens(content)
+        record_usage(
+            "rag_generation",
+            calls=1,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            is_local=self._is_local_url(self.openai_base_url),
+        )
         return CompletionOutput(
             text=content,
-            prompt_tokens=usage.prompt_tokens if usage else estimate_tokens(user_prompt),
-            completion_tokens=usage.completion_tokens if usage else estimate_tokens(content),
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
         )
 
     def _mock_grounded_answer(self, query: str, context_blocks: list[str]) -> str:
@@ -441,7 +497,18 @@ class ModelClients:
         abstained: bool = False,
     ) -> float:
         """Asynchronously score answer faithfulness in [0.0, 1.0]."""
+        context_text = "\n\n".join(context_blocks)
+        est_prompt = (
+            65 + estimate_tokens(query) + estimate_tokens(context_text) + estimate_tokens(answer)
+        )
         if self.mock_mode:
+            record_usage(
+                "faithfulness_judge",
+                calls=1,
+                prompt_tokens=est_prompt,
+                completion_tokens=18,
+                is_local=True,
+            )
             return self._mock_judge_faithfulness(
                 query=query,
                 answer=answer,
@@ -451,7 +518,6 @@ class ModelClients:
             )
 
         client = self._get_async_openai()
-        context_text = "\n\n".join(context_blocks)
         prompt = (
             "Rate how faithfully the Answer is supported by the Context on a 0.0 to 1.0 scale. "
             'Return strictly JSON: {"faithfulness": <float>}.\n\n'
@@ -464,6 +530,14 @@ class ModelClients:
             messages=[{"role": "user", "content": prompt}],
         )
         raw = resp.choices[0].message.content or "{}"
+        usage = resp.usage
+        record_usage(
+            "faithfulness_judge",
+            calls=1,
+            prompt_tokens=usage.prompt_tokens if usage else est_prompt,
+            completion_tokens=usage.completion_tokens if usage else estimate_tokens(raw),
+            is_local=self._is_local_url(self.openai_base_url),
+        )
         try:
             score = float(json.loads(raw).get("faithfulness", 0.5))
         except (ValueError, TypeError, json.JSONDecodeError):
@@ -533,6 +607,18 @@ class ModelClients:
             ],
         )
         raw = (resp.choices[0].message.content or "{}").strip()
+        usage = resp.usage
+        record_usage(
+            "multi_agent_reasoning",
+            calls=1,
+            prompt_tokens=(
+                usage.prompt_tokens
+                if usage
+                else estimate_tokens(system_prompt) + estimate_tokens(user_prompt)
+            ),
+            completion_tokens=usage.completion_tokens if usage else estimate_tokens(raw),
+            is_local=self._is_local_url(self.openai_base_url),
+        )
         if raw.startswith("```"):
             lines = [ln for ln in raw.splitlines() if not ln.strip().startswith("```")]
             raw = "\n".join(lines).strip()

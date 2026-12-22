@@ -57,7 +57,7 @@ uv sync
 uv run python scripts/seed_data.py
 ```
 
-3. Run the deterministic verification gate (Ruff lint, Holdout isolation AST scan, and 42 offline pytest cases).
+3. Run the deterministic verification gate (Ruff lint, Holdout isolation AST scan, and 45 offline pytest cases).
 
 ```bash
 bash scripts/verify.sh
@@ -163,8 +163,12 @@ Place markdown documents in `data/docs/*.md`, place evaluation sets in `data/eva
 | `POST /targets/{target_id}/query` | Compares Baseline vs Tuned retrieval live on one query |
 | `POST /runs` | Starts a LangGraph multi-agent run for `target_id` and returns `thread_id` |
 | `GET /runs/{thread_id}/stream` | Streams replayable Server-Sent Events (`run_started`, `node_progress`, `awaiting_approval`, `run_error`) |
-| `GET /runs/{thread_id}/report` | Returns the report as JSON (`?format=json`) or Markdown (`?format=markdown`) |
+| `GET /runs/{thread_id}/report` | Returns the report, extras, and full API/token `usage` billing breakdown as JSON (`?format=json`) or Markdown (`?format=markdown`) |
 | `POST /runs/{thread_id}/approve` | Resumes `interrupt()` and auto-applies (`config_file`, `patch_source`, or `webhook`) or rolls back |
+
+## API and token usage telemetry
+
+`src/rag_engine/usage.py` attaches a thread-safe `UsageTracker` per `thread_id` via `contextvars`. Every review run automatically records call counts, input/output tokens, token share percentages, and reference USD/CNY estimates across `rag_generation`, `faithfulness_judge`, `multi_agent_reasoning`, `query_rewrite`, `embedding`, `rerank`, and `external_http_query`. The breakdown renders directly inside the dashboard card (`本次审查 API 与 Token 消耗账单`) and in Markdown/JSON reports (`reports/{thread_id}.md` and `.json`). In `MOCK_MODE=true` or local Ollama mode, `actual_cost_usd` is reported as `$0.00` alongside reference cloud cost estimates.
 
 ## Measured benchmarks
 
@@ -203,12 +207,12 @@ scripts/seed_data.py     # Deterministic corpus and dataset generator
 scripts/run_cli.py       # CLI runner with SqliteSaver and HITL approval
 scripts/verify.sh        # Ruff, Holdout isolation AST scan, and pytest gate
 src/schemas/             # Pydantic v2 config, eval, report, and multi-agent schemas
-src/rag_engine/          # clients.py, indexer.py (Qdrant + BM25), pipeline.py
+src/rag_engine/          # clients.py, usage.py (API/token telemetry), indexer.py (Qdrant + BM25), pipeline.py
 src/evaluator/           # metrics.py, judge.py (async Semaphore), scorer.py, runner.py
 src/graph/               # state.py, tools.py, subgraphs/, arbitrator.py, nodes.py, workflow.py
 src/targets/             # Pluggable BuiltIn, SqliteHybrid, HttpRag adapters, registry, external workflow
 src/reporter/            # JSON and Markdown report renderer with multi-agent trace
 src/api/main.py          # Unified FastAPI SSE server, target registry, and HITL auto-apply API
 web/index.html           # Zero-build single-file multi-target dashboard
-tests/                   # 42 offline deterministic tests across 8 test modules
+tests/                   # 45 offline deterministic tests across 9 test modules
 ```

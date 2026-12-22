@@ -288,6 +288,29 @@
         </div>
       </section>
 
+      <section id="usageCard" class="card hidden">
+        <h2>
+          <span>本次审查 API 与 Token 消耗账单</span>
+          <span id="usageModeBadge" class="badge info">-</span>
+        </h2>
+        <div id="usageNote" style="color:var(--muted);font-size:0.82rem;margin-bottom:12px;"></div>
+        <div class="kpi-grid" id="usageKpiGrid"></div>
+        <table>
+          <thead>
+            <tr>
+              <th>API 环节</th>
+              <th>调用次数</th>
+              <th>Input Tokens</th>
+              <th>Output Tokens</th>
+              <th>Total Tokens</th>
+              <th>Token 占比</th>
+              <th>参考估算 (USD)</th>
+            </tr>
+          </thead>
+          <tbody id="usageTableBody"></tbody>
+        </table>
+      </section>
+
       <section id="marginCard" class="card hidden">
         <h2>
           <span>正负样本向量分数边界分布</span>
@@ -680,6 +703,61 @@
       document.getElementById("paramDiffs").innerHTML = report.param_diffs.length
         ? report.param_diffs.map((p) => `<div class="pill"><strong>${esc(p.param)}</strong>: ${esc(p.baseline)} → <span class="pos">${esc(p.best)}</span></div>`).join("")
         : `<div class="pill">无参数变更</div>`;
+
+      // Render API & Token billing card
+      const usage = payload.usage || report.usage_summary;
+      const usageCard = document.getElementById("usageCard");
+      if (usage && usage.total_calls > 0) {
+        usageCard.classList.remove("hidden");
+        const modeBadge = document.getElementById("usageModeBadge");
+        modeBadge.textContent = usage.actual_cost_usd === 0
+          ? (usage.mock_mode ? "MOCK 离线 · 实际 $0.00" : "本机本地 · 实际 $0.00")
+          : `真实 API · $${Number(usage.actual_cost_usd).toFixed(4)}`;
+        modeBadge.className = `badge ${usage.actual_cost_usd === 0 ? "ok" : "warn"}`;
+        document.getElementById("usageNote").textContent = usage.pricing_note || "";
+        document.getElementById("usageKpiGrid").innerHTML = `
+          <div class="kpi">
+            <div class="label">总 API 调用次数</div>
+            <div class="value">${Number(usage.total_calls).toLocaleString()}</div>
+            <div class="sub">含检索、重排、生成、裁判与多 Agent</div>
+          </div>
+          <div class="kpi">
+            <div class="label">总 Input Tokens</div>
+            <div class="value">${Number(usage.total_prompt_tokens).toLocaleString()}</div>
+            <div class="sub">Prompt + Context + Query</div>
+          </div>
+          <div class="kpi">
+            <div class="label">总 Output Tokens</div>
+            <div class="value">${Number(usage.total_completion_tokens).toLocaleString()}</div>
+            <div class="sub">生成回答 + 裁判 JSON + Agent 提案</div>
+          </div>
+          <div class="kpi">
+            <div class="label">参考估算 / 实际云端费用</div>
+            <div class="value">$${Number(usage.estimated_cost_usd).toFixed(4)} <span style="font-size:0.86rem;color:var(--muted);">(¥${Number(usage.estimated_cost_cny).toFixed(2)})</span></div>
+            <div class="sub">实际云端支出: <strong class="pos">$${Number(usage.actual_cost_usd).toFixed(4)}</strong></div>
+          </div>
+        `;
+        document.getElementById("usageTableBody").innerHTML = (usage.breakdown || []).map((row) => `
+          <tr>
+            <td><strong>${esc(row.label)}</strong></td>
+            <td>${Number(row.calls).toLocaleString()}</td>
+            <td>${Number(row.prompt_tokens).toLocaleString()}</td>
+            <td>${Number(row.completion_tokens).toLocaleString()}</td>
+            <td><strong>${Number(row.total_tokens).toLocaleString()}</strong></td>
+            <td>
+              <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px;">
+                <div style="width:72px;height:8px;background:#1e293b;border-radius:4px;overflow:hidden;">
+                  <div style="width:${Math.min(100, row.token_share_pct)}%;height:100%;background:var(--accent);"></div>
+                </div>
+                <span>${Number(row.token_share_pct).toFixed(1)}%</span>
+              </div>
+            </td>
+            <td>$${Number(row.estimated_cost_usd).toFixed(5)}</td>
+          </tr>
+        `).join("");
+      } else {
+        usageCard.classList.add("hidden");
+      }
 
       // Optional Score Margin chart (external targets)
       const marginCard = document.getElementById("marginCard");

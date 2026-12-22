@@ -13,6 +13,7 @@ from langgraph.types import Send, interrupt
 
 from src.graph.state import merge_round_experiments
 from src.rag_engine.clients import ModelClients, get_model_clients
+from src.rag_engine.usage import get_active_tracker
 from src.targets.base import (
     ExternalEvalMetrics,
     ExternalFailureCategory,
@@ -830,6 +831,8 @@ def build_external_target_workflow(
         std_base_hold = _to_standard_metrics(base_hold)
         std_best_hold = _to_standard_metrics(best_hold)
 
+        tracker = get_active_tracker()
+        usage_dict = tracker.summary().model_dump(mode="json") if tracker is not None else None
         report_data = {
             "thread_id": state["thread_id"],
             "generated_at": datetime.now(UTC).isoformat(),
@@ -856,6 +859,7 @@ def build_external_target_workflow(
             "round_summaries": list(state.get("round_summaries", [])),
             "specialist_traces": list(state.get("specialist_traces", [])),
             "arbitration_traces": list(state.get("arbitration_traces", [])),
+            "usage_summary": usage_dict,
             "approval_status": "pending",
             "stop_reason": str(state.get("stop_reason", "")),
         }
