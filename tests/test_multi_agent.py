@@ -234,3 +234,166 @@ def test_budget_arbitrator_resolves_conflicts_and_deduplicates_history() -> None
     assert len(arb2.candidates) >= 2
     for cand in arb2.candidates:
         assert cand.config.fingerprint() not in tested_history
+
+
+def test_real_llm_reasoning_enforces_ownership_bounds_and_graceful_fallback(
+    tmp_path: Path,
+) -> None:
+    class FakeLLMClients(ModelClients):
+        def __init__(self, payload: dict[str, object] | Exception) -> None:
+            super().__init__(mock_mode=False)
+            self._payload = payload
+            self.calls = 0
+
+        def structured_chat(self, system_prompt: str, user_prompt: str) -> dict[str, object]:
+            self.calls += 1
+            if isinstance(self._payload, Exception):
+                raise self._payload
+            return self._payload
+
+    mock_clients = ModelClients(mock_mode=True)
+    store = DualIndexStore(Path("data/docs"), tmp_path / "qdrant_llm", clients=mock_clients)
+    try:
+        pipeline = RAGPipeline(index_store=store, clients=mock_clients)
+        baseline_cfg = RAGConfig.from_yaml(Path("configs/baseline.yaml"))
+
+        # 1. Retrieval Specialist in LLM mode: strips disallowed grounding params & clamps bounds
+        ret_llm = FakeLLMClients(
+            {
+                "proposed_changes": {
+                    "index_profile": "chunk_1024",
+                    "bm25_weight": 0.62,
+                    "recall_top_k": 99,  # out of bounds -> must clamp to 30
+                    "rerank_threshold": 0.99,  # disallowed grounding key -> must strip!
+                },
+                "rationale": "LLM diagnosed chunk splitting and exact-code miss.",
+                "confidence": 0.91,
+            }
+        )
+        ret_prop = run_retrieval_specialist(
+            round_num=1,
+            current_config=baseline_cfg.normalized_dict(),
+            bad_cases=[
+                _make_bad_case(
+                    "s-1",
+                    "What is Step 5 rollback in PostgreSQL Primary Failover SOP?",
+                    FailureCategory.CHUNK_SPLIT,
+                    ["doc_09_db_failover_sop"],
+                )
+            ],
+            pipeline=pipeline,
+            store=store,
+            clients=ret_llm,
+        )
+        assert ret_llm.calls == 1
+        assert ret_prop.reasoning_mode == "llm"
+        assert "rerank_threshold" not in ret_prop.proposed_changes
+        assert ret_prop.proposed_changes["recall_top_k"] == 30
+        assert ret_prop.proposed_changes["vector_weight"] == 0.38
+
+        # 2. Grounding Specialist in LLM mode: strips retrieval keys
+        grd_llm = FakeLLMClients(
+            {
+                "proposed_changes": {
+                    "rerank_threshold": 0.41,
+                    "rerank_top_k": 3,
+                    "bm25_weight": 0.9,  # disallowed retrieval key -> must strip!
+                },
+                "rationale": "LLM tightened rerank cutoff to block unanswerable noise.",
+                "confidence": 0.89,
+            }
+        )
+        grd_prop = run_grounding_specialist(
+            round_num=1,
+            current_config=baseline_cfg.normalized_dict(),
+            bad_cases=[
+                _make_bad_case(
+                    "u-1",
+                    "Which catering vendor supplies lunches at Singapore office?",
+                    FailureCategory.HALLUCINATION_OR_ABSTAIN_FAIL,
+                    [],
+                    is_unanswerable=True,
+                )
+            ],
+            pipeline=pipeline,
+            clients=grd_llm,
+        )
+        assert grd_llm.calls == 1
+        assert grd_prop.reasoning_mode == "llm"
+        assert "bm25_weight" not in grd_prop.proposed_changes
+        assert grd_prop.proposed_changes["rerank_threshold"] == 0.41
+
+        # 3. Budget Arbitrator in LLM mode: sanitizes + deduplicates LLM candidates
+        arb_llm = FakeLLMClients(
+            {
+                "conflicts": [
+                    {
+                        "conflict_type": "LLM_COST_TRADEOFF",
+                        "description": "High recall_top_k=30 risks latency cap.",
+                        "resolution_strategy": "Cap recall_top_k to 12 in balanced plan.",
+                        "compromise_params": {"recall_top_k": 12},
+                    }
+                ],
+                "candidates": [
+                    {
+                        "label": "LLM-Balanced",
+                        "strategy": "llm_pareto",
+                        "expected_tradeoff": "Balanced recall and strict grounding.",
+                        "config": {
+                            "index_profile": "chunk_1024",
+                            "bm25_weight": 0.58,
+                            "vector_weight": 0.42,
+                            "recall_top_k": 12,
+                            "rerank_top_k": 3,
+                            "rerank_threshold": 0.41,
+                            "enable_query_rewrite": False,
+                            "max_context_tokens": 1500,
+                        },
+                    }
+                ],
+            }
+        )
+        base_metrics = EvalMetrics(
+            recall_at_k=0.85,
+            mrr=0.80,
+            faithfulness=0.68,
+            abstain_accuracy=0.50,
+            p95_latency_ms=92.0,
+            avg_total_tokens=560.0,
+            composite_score=0.72,
+            sample_count=30,
+        )
+        arb = arbitrate_proposals(
+            round_num=1,
+            current_best=baseline_cfg,
+            baseline_metrics=base_metrics,
+            retrieval_proposal=ret_prop,
+            grounding_proposal=grd_prop,
+            tested_fingerprints={baseline_cfg.fingerprint()},
+            clients=arb_llm,
+        )
+        assert arb.reasoning_mode == "llm"
+        assert arb.candidates[0].label == "LLM-Balanced"
+        assert len(arb.candidates) == 3
+
+        # 4. Graceful fallback when LLM API fails
+        failing_llm = FakeLLMClients(RuntimeError("upstream timeout"))
+        fallback_prop = run_retrieval_specialist(
+            round_num=1,
+            current_config=baseline_cfg.normalized_dict(),
+            bad_cases=[
+                _make_bad_case(
+                    "s-2",
+                    "What causes ERR_GW_4291?",
+                    FailureCategory.TERM_MISS,
+                    ["doc_01_gateway_errors"],
+                )
+            ],
+            pipeline=pipeline,
+            store=store,
+            clients=failing_llm,
+        )
+        assert fallback_prop.reasoning_mode == "llm_fallback"
+        assert set(fallback_prop.proposed_changes.keys()).issubset(OWNED_RETRIEVAL_PARAMS)
+    finally:
+        store.close()

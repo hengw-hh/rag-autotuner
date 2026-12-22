@@ -52,6 +52,7 @@ class SpecialistProposal(BaseModel):
     round_num: int = Field(ge=1)
     skipped: bool = False
     skip_reason: str = ""
+    reasoning_mode: Literal["deterministic_mock", "llm", "llm_fallback"] = "deterministic_mock"
     handled_categories: list[FailureCategory] = Field(default_factory=list)
     inspected_sample_count: int = Field(default=0, ge=0, le=8)
     tool_steps_used: int = Field(default=0, ge=0, le=2)
@@ -87,6 +88,7 @@ class ArbitrationResult(BaseModel):
     """Output of the Budget Arbitrator combining specialist proposals under cost guardrails."""
 
     round_num: int = Field(ge=1)
+    reasoning_mode: Literal["deterministic_mock", "llm", "llm_fallback"] = "deterministic_mock"
     conflicts: list[ConflictResolution] = Field(default_factory=list)
     candidates: list[CandidatePlan] = Field(default_factory=list)
     deduplicated_count: int = Field(default=0, ge=0)

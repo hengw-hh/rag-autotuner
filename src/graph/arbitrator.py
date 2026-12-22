@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Any, Literal
 
 from src.evaluator.scorer import GuardrailThresholds
+from src.rag_engine.clients import ModelClients
 from src.schemas.config import RAGConfig
 from src.schemas.eval import EvalMetrics
 from src.schemas.multi_agent import (
@@ -68,6 +70,7 @@ def arbitrate_proposals(
     tested_fingerprints: set[str],
     thresholds: GuardrailThresholds = GuardrailThresholds(),
     max_candidates: int = 3,
+    clients: ModelClients | None = None,
 ) -> ArbitrationResult:
     """Fuse specialist proposals, resolve conflicts, and emit 2~3 unique Pareto configs."""
     base_dict = current_best.normalized_dict()
@@ -259,8 +262,91 @@ def arbitrate_proposals(
     selected: list[CandidatePlan] = []
     seen_now: set[str] = set(tested_fingerprints)
     deduplicated_count = 0
+    reasoning_mode: Literal["deterministic_mock", "llm", "llm_fallback"] = "deterministic_mock"
 
+    # Real LLM arbitration mode when MOCK_MODE=false (strictly sanitized and deduplicated!)
+    if clients is not None and not clients.mock_mode:
+        sys_prompt = (
+            "You are the Budget Arbitrator in a multi-agent RAG auto-tuner. "
+            "Combine retrieval_proposal and grounding_proposal while respecting hard latency "
+            f"({thresholds.max_latency_ratio}x baseline) and token "
+            f"({thresholds.max_tokens_ratio}x baseline) guardrails. "
+            "Return strictly JSON with keys: conflicts (list of {conflict_type, description, "
+            "resolution_strategy, compromise_params}) and candidates (list of 2-3 objects with "
+            "{label, strategy, expected_tradeoff, config}). Every config must have valid "
+            "RAGConfig fields: bm25_weight + vector_weight = 1.0, rerank_top_k <= recall_top_k."
+        )
+        user_payload = {
+            "round_num": round_num,
+            "current_best": base_dict,
+            "baseline_guardrails": {
+                "p95_latency_limit_ms": round(latency_budget, 2),
+                "avg_tokens_limit": round(token_budget, 1),
+            },
+            "retrieval_proposal": r_changes,
+            "grounding_proposal": g_changes,
+        }
+        try:
+            llm_out = clients.structured_chat(
+                sys_prompt,
+                json.dumps(user_payload, ensure_ascii=False),
+            )
+            llm_cands = llm_out.get("candidates")
+            added_from_llm = 0
+            if isinstance(llm_cands, list):
+                for idx, item in enumerate(llm_cands):
+                    if not isinstance(item, dict) or not isinstance(item.get("config"), dict):
+                        continue
+                    merged_cfg = {**base_dict, **item["config"]}
+                    cfg = _sanitize_config_dict(merged_cfg)
+                    fp = cfg.fingerprint()
+                    if fp in seen_now:
+                        deduplicated_count += 1
+                        continue
+                    seen_now.add(fp)
+                    selected.append(
+                        CandidatePlan(
+                            label=str(item.get("label") or f"R{round_num}-LLM-{idx + 1}"),
+                            strategy=str(item.get("strategy") or "llm_pareto"),
+                            config=cfg,
+                            expected_tradeoff=str(
+                                item.get("expected_tradeoff") or "LLM-synthesized Pareto candidate."
+                            ),
+                        )
+                    )
+                    added_from_llm += 1
+                    if len(selected) >= max_candidates:
+                        break
+            llm_conflicts = llm_out.get("conflicts")
+            if isinstance(llm_conflicts, list):
+                existing_types = {c.conflict_type for c in conflicts}
+                for item in llm_conflicts:
+                    if not isinstance(item, dict):
+                        continue
+                    ctype = str(item.get("conflict_type") or "LLM_TRADEOFF")
+                    if ctype in existing_types:
+                        continue
+                    conflicts.append(
+                        ConflictResolution(
+                            conflict_type=ctype,
+                            description=str(item.get("description") or ""),
+                            involved_specialists=["retrieval_specialist", "grounding_specialist"],
+                            resolution_strategy=str(item.get("resolution_strategy") or ""),
+                            compromise_params=(
+                                dict(item.get("compromise_params"))
+                                if isinstance(item.get("compromise_params"), dict)
+                                else {}
+                            ),
+                        )
+                    )
+            reasoning_mode = "llm" if added_from_llm > 0 else "llm_fallback"
+        except Exception:
+            reasoning_mode = "llm_fallback"
+
+    # Fill remaining slots from deterministic Pareto frontier (guarantees 2-3 unique candidates)
     for label, strategy, cfg, tradeoff in exploration_pool:
+        if len(selected) >= max_candidates:
+            break
         fp = cfg.fingerprint()
         if fp in seen_now:
             deduplicated_count += 1
@@ -274,15 +360,15 @@ def arbitrate_proposals(
                 expected_tradeoff=tradeoff,
             )
         )
-        if len(selected) >= max_candidates:
-            break
 
     summary = (
-        f"Round {round_num} arbitration synthesized {len(selected)} unique Pareto candidates "
-        f"(resolved {len(conflicts)} conflict(s), filtered {deduplicated_count} duplicate(s))."
+        f"Round {round_num} arbitration ({reasoning_mode}) synthesized {len(selected)} unique "
+        f"Pareto candidates (resolved {len(conflicts)} conflict(s), "
+        f"filtered {deduplicated_count} duplicate(s))."
     )
     return ArbitrationResult(
         round_num=round_num,
+        reasoning_mode=reasoning_mode,
         conflicts=conflicts,
         candidates=selected,
         deduplicated_count=deduplicated_count,

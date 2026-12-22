@@ -8,3 +8,5 @@ data/qdrant_storage/
 data/checkpoints.sqlite*
 reports/
 configs/tuned.yaml
+configs/targets.json
+configs/targets/

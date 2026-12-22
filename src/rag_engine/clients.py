@@ -532,8 +532,14 @@ class ModelClients:
                 {"role": "user", "content": user_prompt},
             ],
         )
-        raw = resp.choices[0].message.content or "{}"
-        return json.loads(raw)
+        raw = (resp.choices[0].message.content or "{}").strip()
+        if raw.startswith("```"):
+            lines = [ln for ln in raw.splitlines() if not ln.strip().startswith("```")]
+            raw = "\n".join(lines).strip()
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("Expected JSON object from structured_chat")
+        return parsed
 
 
 _DEFAULT_CLIENTS: dict[bool, ModelClients] = {}

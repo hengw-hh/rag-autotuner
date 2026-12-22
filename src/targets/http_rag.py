@@ -1,0 +1,363 @@
+"""Generic HTTP RAG target adapter enabling any external RAG API to plug into AutoTuner."""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from src.evaluator.judge import FaithfulnessJudge
+from src.rag_engine.clients import ABSTAIN_PREFIX, ModelClients, get_model_clients
+from src.targets.base import (
+    ExternalEvalMetrics,
+    ExternalQuerySample,
+    ExternalQueryTrace,
+    ExternalSearchConfig,
+    ExternalTargetAdapter,
+    TargetApplyResult,
+    TargetHealth,
+    TargetLiveQueryResult,
+    TargetProfile,
+    TargetQueryHit,
+    load_flexible_dataset,
+    split_stratified_dev_holdout,
+)
+from src.targets.sqlite_hybrid import (
+    aggregate_external_traces,
+    classify_external_failure,
+    judge_external_traces,
+)
+
+
+class HttpRagTarget(ExternalTargetAdapter):
+    """Connects any third-party HTTP RAG service via standard query_url and optional apply_url."""
+
+    def __init__(
+        self,
+        profile: TargetProfile,
+        http_client: httpx.Client | None = None,
+        clients: ModelClients | None = None,
+    ) -> None:
+        super().__init__(profile)
+        s = profile.settings
+        self.query_url = str(s["query_url"]).rstrip("/")
+        self.apply_url = str(s["apply_url"]).rstrip("/") if s.get("apply_url") else None
+        self.health_url = str(s["health_url"]).rstrip("/") if s.get("health_url") else None
+        self.dataset_path = Path(str(s["dataset_path"]))
+        self.publish_config_path = Path(
+            str(s.get("publish_config_path", f"configs/targets/{profile.target_id}.tuned.json"))
+        )
+        self.timeout_sec = float(s.get("timeout_sec", 30.0))
+        self.headers: dict[str, str] = {"Content-Type": "application/json"}
+        if s.get("api_key"):
+            header_name = str(s.get("api_key_header", "Authorization"))
+            val = str(s["api_key"])
+            if header_name.lower() == "authorization" and not val.lower().startswith("bearer "):
+                val = f"Bearer {val}"
+            self.headers[header_name] = val
+        self._client = http_client
+        self.clients = clients or get_model_clients()
+        self.judge = FaithfulnessJudge(clients=self.clients)
+
+    def baseline_config(self) -> ExternalSearchConfig:
+        raw = self.profile.settings.get("baseline_config")
+        if isinstance(raw, dict):
+            return ExternalSearchConfig.model_validate(raw)
+        return ExternalSearchConfig()
+
+    def _request(
+        self, method: str, url: str, json_body: dict[str, Any] | None = None
+    ) -> httpx.Response:
+        if self._client is not None:
+            return self._client.request(method, url, headers=self.headers, json=json_body)
+        with httpx.Client(timeout=self.timeout_sec) as client:
+            return client.request(method, url, headers=self.headers, json=json_body)
+
+    def inspect(self) -> TargetHealth:
+        ds_exists = self.dataset_path.exists()
+        dev_n = 0
+        hold_n = 0
+        presets: list[dict[str, str]] = []
+        if ds_exists:
+            samples = load_flexible_dataset(self.dataset_path)
+            dev, holdout = split_stratified_dev_holdout(samples)
+            dev_n = len(dev)
+            hold_n = len(holdout)
+            for s in samples[:4]:
+                presets.append({"label": f"{s.id}: {s.query[:22]}", "query": s.query})
+
+        reachable = True
+        err: str | None = None
+        if self.health_url:
+            try:
+                resp = self._request("GET", self.health_url)
+                reachable = resp.status_code < 400
+                if not reachable:
+                    err = f"Health endpoint returned HTTP {resp.status_code}"
+            except Exception as exc:
+                reachable = False
+                err = f"Health check failed: {exc}"
+
+        return TargetHealth(
+            target_id=self.profile.target_id,
+            name=self.profile.name,
+            kind=self.profile.kind,
+            available=ds_exists and reachable,
+            dev_count=dev_n,
+            holdout_count=hold_n,
+            publish_destination=self.apply_url or str(self.publish_config_path),
+            supports_source_patch=self.apply_url is not None,
+            preset_queries=presets,
+            details={
+                "query_url": self.query_url,
+                "apply_url": self.apply_url,
+                "health_url": self.health_url,
+                "dataset_path": str(self.dataset_path),
+            },
+            error=err,
+        )
+
+    def load_dev_samples(self) -> list[ExternalQuerySample]:
+        dev, _ = split_stratified_dev_holdout(load_flexible_dataset(self.dataset_path))
+        return dev
+
+    def load_holdout_samples(self) -> list[ExternalQuerySample]:
+        _, holdout = split_stratified_dev_holdout(load_flexible_dataset(self.dataset_path))
+        return holdout
+
+    def _call_query(
+        self,
+        query: str,
+        config: ExternalSearchConfig,
+    ) -> tuple[list[TargetQueryHit], list[TargetQueryHit], float, float, str, bool]:
+        t0 = time.perf_counter()
+        resp = self._request(
+            "POST",
+            self.query_url,
+            json_body={"query": query, "config": config.normalized_dict()},
+        )
+        resp.raise_for_status()
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        data = resp.json()
+
+        def _parse_hits(raw_list: list[dict[str, Any]]) -> list[TargetQueryHit]:
+            out: list[TargetQueryHit] = []
+            for item in raw_list:
+                content = str(item.get("content", item.get("text", "")))
+                doc_id = str(item.get("doc_id", item.get("id", "unknown")))
+                out.append(
+                    TargetQueryHit(
+                        doc_id=doc_id,
+                        doc_type=str(item.get("doc_type", "chunk")),
+                        title=str(item.get("title", "")),
+                        content=content,
+                        content_preview=content[:240].replace("\n", " "),
+                        score=round(float(item.get("score", 0.0)), 4),
+                        vector_score=round(
+                            float(item.get("vector_score", item.get("score", 0.0))), 4
+                        ),
+                        text_score=round(float(item.get("text_score", 0.0)), 4),
+                        entity_key=str(item.get("entity_key", doc_id)),
+                        rescued_by_fts=bool(item.get("rescued_by_fts", False)),
+                    )
+                )
+            return out
+
+        hits = _parse_hits(data.get("hits", data.get("chunks", [])))
+        raw_top5 = _parse_hits(data.get("raw_top5", [])) or hits[:5]
+        embed_ms = float(data.get("embed_ms", 0.0))
+        search_ms = float(data.get("search_ms", data.get("latency_ms", elapsed_ms)))
+        answer = str(data.get("answer", "") or "")
+        raw_abstained = data.get("abstained")
+        if raw_abstained is not None:
+            abstained = bool(raw_abstained)
+        else:
+            low_ans = answer.lower()
+            abstained = (
+                len(hits) == 0
+                or answer.startswith(ABSTAIN_PREFIX)
+                or "cannot find" in low_ans
+                or "insufficient evidence" in low_ans
+                or "无法回答" in answer
+            )
+        return hits, raw_top5, embed_ms, search_ms, answer, abstained
+
+    def evaluate_samples(
+        self,
+        samples: list[ExternalQuerySample],
+        config: ExternalSearchConfig,
+        baseline_chars: float | None = None,
+    ) -> tuple[ExternalEvalMetrics, list[ExternalQueryTrace]]:
+        traces: list[ExternalQueryTrace] = []
+        embed_times: list[float] = []
+        search_times: list[float] = []
+
+        for sample in samples:
+            hits, raw_top5, emb_ms, s_ms, answer, abstained = self._call_query(sample.query, config)
+            embed_times.append(emb_ms)
+            search_times.append(s_ms)
+            top_raw = raw_top5[0] if raw_top5 else None
+            returned_chars = sum(len(h.title) + len(h.content) for h in hits)
+
+            if sample.category == "positive":
+                blob = " ".join(f"{h.title} {h.content}".lower() for h in hits)
+                if sample.expected_terms:
+                    matched = [t for t in sample.expected_terms if t.lower() in blob]
+                    missed = [t for t in sample.expected_terms if t.lower() not in blob]
+                    cov = len(matched) / len(sample.expected_terms)
+                    hit_ok = len(matched) > 0
+                    mrr = 0.0
+                    for rank, h in enumerate(hits, start=1):
+                        hb = f"{h.title} {h.content}".lower()
+                        if any(t.lower() in hb for t in sample.expected_terms):
+                            mrr = 1.0 / rank
+                            break
+                else:
+                    exp_set = set(sample.expected_doc_ids)
+                    got_ids = [h.doc_id for h in hits]
+                    matched = [d for d in sample.expected_doc_ids if d in got_ids]
+                    missed = [d for d in sample.expected_doc_ids if d not in got_ids]
+                    cov = len(matched) / max(1, len(exp_set))
+                    hit_ok = cov > 0
+                    mrr = next(
+                        (1.0 / r for r, d in enumerate(got_ids, start=1) if d in exp_set),
+                        0.0,
+                    )
+                f_cat, f_detail = classify_external_failure(
+                    sample, config, hits, raw_top5, matched, cov, abstained=abstained
+                )
+                traces.append(
+                    ExternalQueryTrace(
+                        sample_id=sample.id,
+                        split=sample.split,
+                        category=sample.category,
+                        query=sample.query,
+                        expected_terms=list(sample.expected_terms),
+                        expected_doc_ids=list(sample.expected_doc_ids),
+                        matched_terms=matched,
+                        missed_terms=missed,
+                        term_coverage=round(cov, 4),
+                        hit_success=hit_ok,
+                        mrr=round(mrr, 4),
+                        top_raw_vector_score=top_raw.vector_score if top_raw else 0.0,
+                        top_raw_doc_id=top_raw.doc_id if top_raw else "",
+                        top_raw_title=top_raw.title if top_raw else "",
+                        returned_chars=returned_chars,
+                        embed_ms=emb_ms,
+                        search_ms=s_ms,
+                        answer=answer,
+                        abstained=abstained,
+                        hits=hits,
+                        failure_category=f_cat,
+                        failure_detail=f_detail,
+                    )
+                )
+            else:
+                is_fp = len(hits) > 0
+                f_cat, f_detail = classify_external_failure(
+                    sample, config, hits, raw_top5, [], 0.0, abstained=abstained
+                )
+                traces.append(
+                    ExternalQueryTrace(
+                        sample_id=sample.id,
+                        split=sample.split,
+                        category=sample.category,
+                        query=sample.query,
+                        term_coverage=0.0 if is_fp else 1.0,
+                        hit_success=not is_fp,
+                        mrr=0.0 if is_fp else 1.0,
+                        false_positive=is_fp,
+                        top_raw_vector_score=top_raw.vector_score if top_raw else 0.0,
+                        top_raw_doc_id=top_raw.doc_id if top_raw else "",
+                        top_raw_title=top_raw.title if top_raw else "",
+                        returned_chars=returned_chars,
+                        embed_ms=emb_ms,
+                        search_ms=s_ms,
+                        answer=answer,
+                        abstained=abstained,
+                        hits=hits,
+                        failure_category=f_cat,
+                        failure_detail=f_detail,
+                    )
+                )
+
+        traces = judge_external_traces(traces, self.judge)
+        return aggregate_external_traces(traces, embed_times, search_times, baseline_chars), traces
+
+    def run_live_query(
+        self,
+        query: str,
+        baseline_cfg: ExternalSearchConfig | None = None,
+        tuned_cfg: ExternalSearchConfig | None = None,
+    ) -> TargetLiveQueryResult:
+        b_cfg = baseline_cfg or self.baseline_config()
+        t_cfg = tuned_cfg or b_cfg
+        b_hits, b_raw, emb_ms, b_ms, b_ans, b_abs = self._call_query(query, b_cfg)
+        t_hits, _, _, t_ms, t_ans, t_abs = self._call_query(query, t_cfg)
+        return TargetLiveQueryResult(
+            target_id=self.profile.target_id,
+            query=query,
+            embed_ms=emb_ms,
+            baseline={
+                "config": b_cfg.normalized_dict(),
+                "search_ms": b_ms,
+                "hit_count": len(b_hits),
+                "answer": b_ans,
+                "abstained": b_abs,
+                "hits": [h.model_dump(mode="json") for h in b_hits],
+                "raw_top5": [h.model_dump(mode="json") for h in b_raw],
+            },
+            tuned={
+                "config": t_cfg.normalized_dict(),
+                "search_ms": t_ms,
+                "hit_count": len(t_hits),
+                "answer": t_ans,
+                "abstained": t_abs,
+                "hits": [h.model_dump(mode="json") for h in t_hits],
+            },
+        )
+
+    def apply_config(
+        self,
+        config: ExternalSearchConfig,
+        apply_mode: str = "config_file",
+        thread_id: str = "",
+        reviewer: str = "",
+    ) -> TargetApplyResult:
+        payload = {
+            "target_id": self.profile.target_id,
+            "thread_id": thread_id,
+            "reviewer": reviewer,
+            "applied_at": datetime.now(UTC).isoformat(),
+            "config": config.normalized_dict(),
+        }
+        self.publish_config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.publish_config_path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+        if self.apply_url and apply_mode in {"webhook", "patch_source", "auto"}:
+            resp = self._request("POST", self.apply_url, json_body=payload)
+            resp.raise_for_status()
+            return TargetApplyResult(
+                target_id=self.profile.target_id,
+                applied=True,
+                method="http_webhook",
+                destination=self.apply_url,
+                summary=(
+                    f"Hot-applied tuned config via POST {self.apply_url} (HTTP {resp.status_code})."
+                ),
+            )
+
+        return TargetApplyResult(
+            target_id=self.profile.target_id,
+            applied=True,
+            method="json_file",
+            destination=str(self.publish_config_path),
+            summary=f"Saved tuned config to {self.publish_config_path}.",
+        )

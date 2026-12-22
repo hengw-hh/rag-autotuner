@@ -40,6 +40,7 @@ class SpecialistTraceEntry(BaseModel):
     specialist: str
     skipped: bool = False
     skip_reason: str = ""
+    reasoning_mode: str = "deterministic_mock"
     tool_steps_used: int = 0
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     proposed_changes: dict[str, Any] = Field(default_factory=dict)
@@ -51,6 +52,7 @@ class ArbitrationTraceEntry(BaseModel):
     """Audit record for budget arbitrator decisions in a round."""
 
     round_num: int
+    reasoning_mode: str = "deterministic_mock"
     conflicts: list[dict[str, Any]] = Field(default_factory=list)
     selected_candidates: list[dict[str, Any]] = Field(default_factory=list)
     deduplicated_count: int = 0

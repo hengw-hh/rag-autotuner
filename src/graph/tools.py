@@ -10,9 +10,7 @@ from src.rag_engine.indexer import DualIndexStore, get_index_store
 from src.rag_engine.pipeline import RAGPipeline
 from src.schemas.config import IndexProfile, RAGConfig
 
-RETRIEVAL_TOOL_NAMES: frozenset[str] = frozenset(
-    {"inspect_doc_chunks", "inspect_retrieval_scores"}
-)
+RETRIEVAL_TOOL_NAMES: frozenset[str] = frozenset({"inspect_doc_chunks", "inspect_retrieval_scores"})
 GROUNDING_TOOL_NAMES: frozenset[str] = frozenset(
     {"inspect_rerank_distribution", "inspect_answer_grounding"}
 )
@@ -197,9 +195,8 @@ def inspect_answer_grounding(
         "retrieved_chunk_count": len(retrieved_chunks),
         "low_relevance_chunk_docs": low_relevance_chunks,
         "unsupported_token_sample": unsupported[:8],
-        "noise_contamination_detected": len(low_relevance_chunks) >= 2 or (
-            is_unanswerable and len(retrieved_chunks) > 0
-        ),
+        "noise_contamination_detected": len(low_relevance_chunks) >= 2
+        or (is_unanswerable and len(retrieved_chunks) > 0),
     }
 
 

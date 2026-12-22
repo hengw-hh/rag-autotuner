@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Enterprise RAG AutoTuner — Multi-Agent Dashboard</title>
+  <title>Enterprise RAG AutoTuner — Pluggable Multi-Agent Platform</title>
   <style>
     :root {
-      --bg: #0f172a;
-      --panel: #1e293b;
-      --panel-alt: #162033;
-      --border: #334155;
+      --bg: #0b1120;
+      --panel: #151f32;
+      --panel-alt: #0f172a;
+      --border: #293548;
       --text: #e2e8f0;
       --muted: #94a3b8;
       --accent: #38bdf8;
@@ -26,105 +26,76 @@
       color: var(--text);
       line-height: 1.5;
     }
-    .container {
-      max-width: 1240px;
-      margin: 0 auto;
-      padding: 24px 20px 64px;
-    }
+    .container { max-width: 1320px; margin: 0 auto; padding: 22px 20px 64px; }
     header {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 16px;
-      padding-bottom: 18px;
-      border-bottom: 1px solid var(--border);
-      margin-bottom: 22px;
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 14px; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 18px;
     }
-    h1 { margin: 0; font-size: 1.45rem; letter-spacing: -0.01em; }
-    .subtitle { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+    h1 { margin: 0; font-size: 1.45rem; }
+    .subtitle { color: var(--muted); font-size: 0.88rem; margin-top: 4px; }
     .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    select, input[type="text"] {
-      background: var(--panel);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px 12px;
-      font-size: 0.9rem;
+    select, input[type="text"], textarea {
+      background: var(--panel); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 12px; font-size: 0.88rem;
     }
     button {
-      border: none;
-      border-radius: 8px;
-      padding: 9px 16px;
-      font-weight: 600;
-      font-size: 0.9rem;
-      cursor: pointer;
-      transition: opacity 0.15s ease, transform 0.1s ease;
+      border: none; border-radius: 8px; padding: 9px 15px; font-weight: 600; font-size: 0.88rem;
+      cursor: pointer; transition: opacity 0.15s ease;
     }
-    button:hover:not(:disabled) { opacity: 0.92; transform: translateY(-1px); }
+    button:hover:not(:disabled) { opacity: 0.92; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn-primary { background: var(--accent); color: #082f49; }
+    .btn-secondary { background: var(--panel); color: var(--text); border: 1px solid var(--border); }
     .btn-approve { background: var(--green); color: #052e16; }
     .btn-reject { background: var(--red); color: #fff; }
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      font-size: 0.78rem;
-      font-weight: 600;
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
+    .btn-sm { padding: 5px 10px; font-size: 0.8rem; }
+    .btn-chip {
+      background: var(--panel-alt); color: var(--muted); border: 1px solid var(--border);
+      padding: 5px 10px; font-size: 0.78rem; border-radius: 999px;
     }
-    .badge.running { color: var(--accent); border-color: var(--accent); }
-    .badge.awaiting_approval { color: var(--amber); border-color: var(--amber); }
-    .badge.approved { color: var(--green); border-color: var(--green); }
-    .badge.rejected, .badge.failed { color: var(--red); border-color: var(--red); }
+    .btn-chip.active, .btn-chip:hover { color: var(--accent); border-color: var(--accent); }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+      border-radius: 999px; font-size: 0.76rem; font-weight: 600;
+      background: var(--panel-alt); border: 1px solid var(--border);
+    }
+    .badge.running, .badge.info { color: var(--accent); border-color: var(--accent); }
+    .badge.awaiting_approval, .badge.warn { color: var(--amber); border-color: var(--amber); }
+    .badge.approved, .badge.ok { color: var(--green); border-color: var(--green); }
+    .badge.rejected, .badge.failed, .badge.err { color: var(--red); border-color: var(--red); }
+    .badge.purple { color: var(--purple); border-color: var(--purple); }
 
     .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 18px 20px;
-      margin-bottom: 18px;
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 12px; padding: 18px 20px; margin-bottom: 18px;
     }
     .card h2 {
-      margin: 0 0 12px;
-      font-size: 1.05rem;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
+      margin: 0 0 12px; font-size: 1.04rem;
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
     }
-    .pipeline {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
-      gap: 10px;
+    .env-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+    .env-box {
+      background: var(--panel-alt); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px 12px; font-size: 0.82rem;
     }
+    .env-box .k { color: var(--muted); font-size: 0.75rem; }
+    .env-box .v { font-weight: 700; margin-top: 3px; word-break: break-word; }
+
+    .pipeline { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 8px; }
     .stage {
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px;
-      font-size: 0.8rem;
-      transition: all 0.2s ease;
+      background: var(--panel-alt); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px; font-size: 0.78rem;
     }
-    .stage .name { font-weight: 700; display: block; margin-bottom: 4px; }
-    .stage .meta { color: var(--muted); font-size: 0.74rem; }
-    .stage.active { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56,189,248,0.4); }
+    .stage .name { font-weight: 700; display: block; margin-bottom: 3px; }
+    .stage .meta { color: var(--muted); font-size: 0.72rem; }
     .stage.done { border-color: var(--green); background: rgba(34, 197, 94, 0.08); }
     .stage.waiting { border-color: var(--amber); background: rgba(245, 158, 11, 0.12); }
 
     .log-box {
-      margin-top: 14px;
-      max-height: 180px;
-      overflow-y: auto;
-      background: #0b1220;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.8rem;
+      margin-top: 12px; max-height: 170px; overflow-y: auto; background: #070c16;
+      border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+      font-family: ui-monospace, Consolas, monospace; font-size: 0.78rem;
     }
     .log-line { margin: 3px 0; color: #cbd5e1; }
     .log-line .ts { color: var(--muted); margin-right: 8px; }
@@ -133,94 +104,90 @@
     .approval-banner {
       display: none;
       background: linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(56, 189, 248, 0.10));
-      border: 1px solid var(--amber);
-      border-radius: 12px;
-      padding: 16px 20px;
-      margin-bottom: 18px;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 12px;
+      border: 1px solid var(--amber); border-radius: 12px; padding: 16px 20px; margin-bottom: 18px;
+      align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
     }
     .approval-banner.visible { display: flex; }
 
-    .kpi-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-      gap: 12px;
-      margin-bottom: 16px;
-    }
-    .kpi {
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-    }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 14px; }
+    .kpi { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
     .kpi .label { color: var(--muted); font-size: 0.78rem; }
-    .kpi .value { font-size: 1.3rem; font-weight: 700; margin-top: 4px; }
-    .delta-pos { color: var(--green); }
-    .delta-neg { color: var(--red); }
+    .kpi .value { font-size: 1.28rem; font-weight: 700; margin-top: 4px; }
+    .kpi .sub { color: var(--muted); font-size: 0.76rem; margin-top: 2px; }
+    .pos { color: var(--green); }
+    .neg { color: var(--red); }
 
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 0.88rem;
-    }
-    th, td {
-      padding: 9px 10px;
-      border-bottom: 1px solid var(--border);
-      text-align: right;
-    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: right; }
     th:first-child, td:first-child { text-align: left; }
     th { color: var(--muted); font-weight: 600; }
 
     .pill-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
     .pill {
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 6px 10px;
-      font-family: ui-monospace, Consolas, monospace;
-      font-size: 0.8rem;
+      background: var(--panel-alt); border: 1px solid var(--border); border-radius: 8px;
+      padding: 6px 10px; font-family: ui-monospace, Consolas, monospace; font-size: 0.78rem;
+    }
+
+    .margin-chart { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .bar-row {
+      display: grid; grid-template-columns: 76px 1fr 56px; align-items: center;
+      gap: 10px; margin: 4px 0; font-size: 0.75rem; font-family: ui-monospace, Consolas, monospace;
+    }
+    .bar-track { position: relative; height: 13px; background: #1e293b; border-radius: 4px; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 4px; }
+    .bar-fill.pos-bar { background: linear-gradient(90deg, #0ea5e9, #22c55e); }
+    .bar-fill.pos-miss { background: linear-gradient(90deg, #f59e0b, #ef4444); }
+    .bar-fill.neg-bar { background: #64748b; }
+    .threshold-line { position: absolute; top: 0; bottom: 0; width: 2px; z-index: 3; }
+
+    .plan-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; margin-bottom: 12px; }
+    .plan-card {
+      background: var(--panel-alt); border: 1px solid var(--border); border-left: 4px solid var(--accent);
+      border-radius: 10px; padding: 12px 14px; font-size: 0.84rem;
+    }
+    .plan-card.P0 { border-left-color: var(--red); }
+    .plan-card.P1 { border-left-color: var(--amber); }
+    .plan-card h3 { margin: 5px 0 6px; font-size: 0.94rem; }
+    .plan-card p { margin: 4px 0; color: #cbd5e1; }
+    pre {
+      background: #070c16; border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; overflow-x: auto; font-size: 0.8rem; color: #bae6fd; margin: 8px 0 0;
     }
 
     details {
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      margin-bottom: 10px;
+      background: var(--panel-alt); border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px 14px; margin-bottom: 10px;
     }
     summary { cursor: pointer; font-weight: 600; color: var(--accent); }
-    .trace-block { margin-top: 10px; font-size: 0.85rem; }
     .conflict-box {
-      border-left: 3px solid var(--amber);
-      background: rgba(245, 158, 11, 0.08);
-      padding: 8px 12px;
-      border-radius: 6px;
-      margin: 8px 0;
+      border-left: 3px solid var(--amber); background: rgba(245, 158, 11, 0.08);
+      padding: 8px 12px; border-radius: 6px; margin: 8px 0; font-size: 0.84rem;
     }
-    .badcase-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-      gap: 12px;
-    }
+
+    .compare-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
+    @media (max-width: 820px) { .compare-cols { grid-template-columns: 1fr; } }
+    .hit-col { background: #080e1a; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+    .hit-item { border-top: 1px solid #1e293b; padding-top: 6px; margin-top: 6px; font-size: 0.78rem; }
+    .hit-item:first-of-type { border-top: none; padding-top: 0; margin-top: 4px; }
+
+    .badcase-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; }
     .badcase-card {
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      font-size: 0.84rem;
+      background: var(--panel-alt); border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px 14px; font-size: 0.83rem;
     }
-    .badcase-card .query { font-weight: 600; margin: 6px 0; }
-    .ans-diff {
-      background: #0b1220;
-      border-radius: 6px;
-      padding: 8px;
-      margin-top: 6px;
-      font-size: 0.78rem;
-      color: #cbd5e1;
+
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78);
+      display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px;
     }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%; max-width: 620px; background: var(--panel);
+      border: 1px solid var(--border); border-radius: 14px; padding: 20px 22px;
+    }
+    .form-row { margin-bottom: 12px; }
+    .form-row label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 4px; }
+    .form-row input, .form-row select { width: 100%; }
     .hidden { display: none; }
   </style>
 </head>
@@ -229,50 +196,76 @@
     <header>
       <div>
         <h1>Enterprise RAG AutoTuner</h1>
-        <div class="subtitle">LangGraph 多 Agent 自动调优状态机（Retrieval &amp; Grounding Specialists + Budget Arbitrator + Blind Holdout + HITL）</div>
+        <div class="subtitle">可插拔多目标 RAG 自动调优平台（内置 Qdrant+BM25 · Saul / 任意 SQLite 混合 RAG · 任意外部 HTTP RAG + LangGraph 多 Agent + HITL 自动落盘）</div>
       </div>
       <div class="controls">
-        <label for="maxRounds" style="color:var(--muted);font-size:0.85rem;">Max Rounds:</label>
-        <select id="maxRounds">
-          <option value="1">1</option>
-          <option value="2">2</option>
-          <option value="3" selected>3</option>
+        <select id="targetSelect" style="min-width:250px;"></select>
+        <button id="openAddModalBtn" class="btn-secondary">+ 接入新 RAG 目标</button>
+        <select id="maxRounds" title="最大自动调优轮次">
+          <option value="1">1 Round</option>
+          <option value="2">2 Rounds</option>
+          <option value="3" selected>3 Rounds</option>
         </select>
         <button id="startBtn" class="btn-primary">启动自动调优</button>
         <span id="statusBadge" class="badge">IDLE</span>
       </div>
     </header>
 
+    <section class="card">
+      <h2>
+        <span id="targetTitle">目标 RAG 运行状态</span>
+        <span id="targetHealthBadge" class="badge">加载中...</span>
+      </h2>
+      <div class="env-grid" id="targetHealthGrid"></div>
+    </section>
+
     <div id="approvalBanner" class="approval-banner">
       <div>
-        <strong>Human-in-the-Loop 审批挂起 (`human_approval`)</strong>
-        <div style="font-size:0.85rem;color:var(--muted);margin-top:2px;">
-          请审阅下方 Dev / Holdout 盲测对比报告与多 Agent 仲裁轨迹，确认无过拟合及护栏违约后决定是否发布 <code>configs/tuned.yaml</code>。
+        <strong>Human-in-the-Loop 审批挂起（`human_approval`）</strong>
+        <div id="approvalDesc" style="font-size:0.84rem;color:var(--muted);margin-top:2px;">
+          审阅下方 Dev / Blind Holdout 实测对比、多 Agent 仲裁轨迹与参数 Diff，批准后系统将自动应用最优配置。
         </div>
       </div>
       <div class="controls">
-        <input id="reviewerInput" type="text" placeholder="审批人 (e.g. sre-lead)" value="sre-reviewer" />
-        <button id="approveBtn" class="btn-approve">批准发布 (Publish)</button>
-        <button id="rejectBtn" class="btn-reject">拒绝回退 (Reject)</button>
+        <select id="applyModeSelect" class="hidden">
+          <option value="config_file">安全模式：仅写入目标配置文件 (JSON)</option>
+          <option value="patch_source">直写模式：自动热更新目标源码/Webhook（含 .bak 备份）</option>
+        </select>
+        <input id="reviewerInput" type="text" value="sre-reviewer" placeholder="审批人" style="width:150px;" />
+        <button id="approveBtn" class="btn-approve">批准并自动应用</button>
+        <button id="rejectBtn" class="btn-reject">拒绝回退</button>
       </div>
     </div>
 
     <section class="card">
       <h2>
-        <span>多 Agent 状态机执行进度</span>
-        <span id="threadLabel" style="font-size:0.82rem;color:var(--muted);font-family:monospace;">thread_id: -</span>
+        <span>多 Agent 自动调优状态机（SSE 实时推送）</span>
+        <span id="threadLabel" style="font-size:0.8rem;color:var(--muted);font-family:monospace;">thread_id: -</span>
       </h2>
       <div class="pipeline" id="pipelineStages"></div>
       <div class="log-box" id="eventLog">
-        <div class="log-line" style="color:var(--muted);">点击「启动自动调优」开始实时 SSE 进度推送...</div>
+        <div class="log-line" style="color:var(--muted);">选择顶部任意 RAG 目标后点击「启动自动调优」开始实时闭环调优...</div>
       </div>
+    </section>
+
+    <section class="card">
+      <h2>
+        <span>实时单条查询对比（Baseline vs Tuned，直连当前选中 RAG 目标）</span>
+        <span id="liveQueryTiming" class="badge info">Ready</span>
+      </h2>
+      <div class="controls" style="margin-bottom:10px;">
+        <input id="liveQueryInput" type="text" style="flex:1;min-width:260px;" placeholder="输入任意查询词，现场对比当前目标 Baseline 与最优配置召回..." />
+        <button id="liveQueryBtn" class="btn-primary">实时对比召回</button>
+      </div>
+      <div class="controls" id="presetChips" style="margin-bottom:10px;"></div>
+      <div id="liveQueryResult" class="hidden"></div>
     </section>
 
     <div id="reportSection" class="hidden">
       <section class="card">
         <h2>
-          <span>Baseline vs Best 指标对比（Dev &amp; Blind Holdout）</span>
-          <span id="guardrailBadge" class="badge">Guardrail: OK</span>
+          <span>Baseline vs Best 实测对比（Dev &amp; Blind Holdout）</span>
+          <span id="guardrailBadge" class="badge ok">Guardrail: PASS</span>
         </h2>
         <div class="kpi-grid" id="kpiGrid"></div>
         <table>
@@ -290,9 +283,26 @@
           <tbody id="metricsBody"></tbody>
         </table>
         <div style="margin-top:14px;">
-          <div style="font-size:0.85rem;color:var(--muted);font-weight:600;">参数变更 Diff（Parameter Diff）</div>
+          <div style="font-size:0.84rem;color:var(--muted);font-weight:600;">参数变更 Diff</div>
           <div class="pill-row" id="paramDiffs"></div>
         </div>
+      </section>
+
+      <section id="marginCard" class="card hidden">
+        <h2>
+          <span>正负样本向量分数边界分布</span>
+          <span id="marginLegend" class="badge ok"></span>
+        </h2>
+        <div class="margin-chart" id="marginChart"></div>
+      </section>
+
+      <section id="planCard" class="card hidden">
+        <h2>
+          <span>落地优化方案与自动应用配置预览</span>
+          <button id="copyPatchBtn" class="btn-secondary btn-sm">复制配置 / 补丁</button>
+        </h2>
+        <div class="plan-grid" id="planGrid"></div>
+        <pre id="patchCode"></pre>
       </section>
 
       <section class="card">
@@ -301,190 +311,213 @@
       </section>
 
       <section class="card">
-        <h2><span>Top 5 Bad Case 修复前后对照</span></h2>
-        <div class="badcase-grid" id="badCases"></div>
+        <h2>
+          <span>Bad Case 修复前后对照与逐题实测明细</span>
+          <div class="controls hidden" id="traceFilters">
+            <button class="btn-chip active" data-filter="bad">仅看基线问题题</button>
+            <button class="btn-chip" data-filter="all">全部</button>
+            <button class="btn-chip" data-filter="dev">Dev</button>
+            <button class="btn-chip" data-filter="holdout">Holdout 盲测</button>
+            <button class="btn-chip" data-filter="negative">负样本拒答</button>
+          </div>
+        </h2>
+        <div id="badCases"></div>
       </section>
+    </div>
+  </div>
+
+  <!-- Register Custom RAG Target Modal -->
+  <div id="addTargetModal" class="modal-backdrop">
+    <div class="modal">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+        <h2 style="margin:0;font-size:1.1rem;">接入新的 RAG 目标</h2>
+        <button id="closeModalBtn" class="btn-secondary btn-sm">关闭</button>
+      </div>
+      <div class="form-row">
+        <label>目标类型</label>
+        <select id="newTargetKind">
+          <option value="http_rag">Generic HTTP RAG（任意外部服务：query_url + 可选 apply_url）</option>
+          <option value="sqlite_hybrid">SQLite Hybrid RAG（本地 SQLite FTS5 + Ollama/OpenAI 向量库）</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label>Target ID（小写字母、数字、连字符）</label>
+        <input id="newTargetId" type="text" placeholder="my-prod-rag" />
+      </div>
+      <div class="form-row">
+        <label>显示名称</label>
+        <input id="newTargetName" type="text" placeholder="My Production RAG" />
+      </div>
+      <div id="httpFields">
+        <div class="form-row">
+          <label>Query URL（POST {"query", "config"} -> {"hits": [...]}）</label>
+          <input id="newQueryUrl" type="text" placeholder="http://127.0.0.1:9000/rag/query" />
+        </div>
+        <div class="form-row">
+          <label>Apply Webhook URL（可选，审批通过后自动 POST 新配置热生效）</label>
+          <input id="newApplyUrl" type="text" placeholder="http://127.0.0.1:9000/rag/config" />
+        </div>
+      </div>
+      <div id="sqliteFields" class="hidden">
+        <div class="form-row">
+          <label>SQLite 数据库路径</label>
+          <input id="newDbPath" type="text" placeholder="C:\path\to\rag.sqlite" />
+        </div>
+        <div class="form-row">
+          <label>Embedding Base URL 与模型名</label>
+          <div style="display:grid;grid-template-columns:2fr 1fr;gap:8px;">
+            <input id="newEmbUrl" type="text" value="http://127.0.0.1:11434/v1" />
+            <input id="newEmbModel" type="text" value="bge-m3" />
+          </div>
+        </div>
+        <div class="form-row">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+            <input id="newGenAnswers" type="checkbox" style="width:auto;" />
+            启用端到端生成与 Faithfulness 忠实度评测（调用当前 LLM / Mock 评估生成忠实度）
+          </label>
+        </div>
+      </div>
+      <div class="form-row">
+        <label>评测集 JSONL 路径（支持 expectedTerms 或 expected_doc_ids）</label>
+        <input id="newDatasetPath" type="text" placeholder="data/eval_sets/dev.jsonl" />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px;">
+        <button id="saveTargetBtn" class="btn-primary">注册并检测连通性</button>
+      </div>
     </div>
   </div>
 
   <script>
     const STAGES = [
-      { id: "eval_baseline", label: "Eval Baseline", sub: "Dev 基线评测" },
-      { id: "triage_bad_cases", label: "Triage Bad Cases", sub: "故障域分流" },
-      { id: "retrieval_specialist", label: "Retrieval Agent", sub: "TERM_MISS / CHUNK" },
-      { id: "grounding_specialist", label: "Grounding Agent", sub: "NOISE / ABSTAIN" },
-      { id: "budget_arbitrator", label: "Budget Arbitrator", sub: "冲突消解与去重" },
-      { id: "run_experiment", label: "Send Experiments", sub: "并行候选验证" },
-      { id: "decide_next", label: "Decide Next", sub: "收敛 / 熔断" },
-      { id: "eval_holdout", label: "Blind Holdout", sub: "最终盲测隔离" },
-      { id: "generate_report", label: "Generate Report", sub: "对比报告生成" },
-      { id: "human_approval", label: "HITL Approval", sub: "interrupt() 挂起" },
-      { id: "publish_config", label: "Publish Config", sub: "写出 tuned.yaml" }
+      { id: "eval_baseline", label: "Eval Baseline", sub: "Dev 基线" },
+      { id: "triage_bad_cases", label: "Triage", sub: "故障分流" },
+      { id: "retrieval_specialist", label: "Retrieval Agent", sub: "召回诊断" },
+      { id: "grounding_specialist", label: "Grounding Agent", sub: "精排/拒答" },
+      { id: "budget_arbitrator", label: "Arbitrator", sub: "仲裁去重" },
+      { id: "run_experiment", label: "Send Exp", sub: "并行验证" },
+      { id: "decide_next", label: "Decide Next", sub: "收敛熔断" },
+      { id: "eval_holdout", label: "Blind Holdout", sub: "隔离盲测" },
+      { id: "generate_report", label: "Report", sub: "报告轨迹" },
+      { id: "human_approval", label: "HITL", sub: "interrupt 审批" },
+      { id: "publish_config", label: "Auto-Apply", sub: "落盘生效" }
     ];
 
+    let targetsCache = [];
+    let selectedTargetId = "builtin-enterprise";
     let currentThreadId = null;
     let activeEventSource = null;
+    let currentReportPayload = null;
+    let currentTraceFilter = "bad";
+
+    function esc(v) {
+      return String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
 
     function renderStages(stateMap = {}) {
-      const el = document.getElementById("pipelineStages");
-      el.innerHTML = STAGES.map(s => {
-        const st = stateMap[s.id] || "";
-        return `<div class="stage ${st}" id="stage-${s.id}">
+      document.getElementById("pipelineStages").innerHTML = STAGES.map((s) => `
+        <div class="stage ${stateMap[s.id] || ""}" id="stage-${s.id}">
           <span class="name">${s.label}</span>
           <span class="meta">${s.sub}</span>
-        </div>`;
-      }).join("");
+        </div>
+      `).join("");
+    }
+
+    function markStage(id, cls) {
+      const el = document.getElementById(`stage-${id}`);
+      if (el) el.className = `stage ${cls}`;
     }
 
     function setStatus(status) {
-      const badge = document.getElementById("statusBadge");
-      badge.textContent = status.toUpperCase();
-      badge.className = `badge ${status}`;
+      const b = document.getElementById("statusBadge");
+      b.textContent = status.toUpperCase();
+      b.className = `badge ${status}`;
     }
 
     function appendLog(node, text) {
       const box = document.getElementById("eventLog");
-      const now = new Date().toLocaleTimeString();
       const line = document.createElement("div");
       line.className = "log-line";
-      line.innerHTML = `<span class="ts">[${now}]</span><span class="node">${node}</span>${escapeHtml(text)}`;
+      line.innerHTML = `<span class="ts">[${new Date().toLocaleTimeString()}]</span><span class="node">${esc(node)}</span>${esc(text)}`;
       box.appendChild(line);
       box.scrollTop = box.scrollHeight;
     }
 
-    function escapeHtml(str) {
-      return String(str ?? "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
+    async function loadTargets(keepSelection = false) {
+      const res = await fetch("/targets");
+      const data = await res.json();
+      targetsCache = data.targets || [];
+      const sel = document.getElementById("targetSelect");
+      const prev = keepSelection ? selectedTargetId : null;
+      sel.innerHTML = targetsCache.map((item) => {
+        const p = item.profile;
+        const h = item.health;
+        const dot = h.available ? "●" : "○";
+        return `<option value="${esc(p.target_id)}">${dot} ${esc(p.name)} [${esc(p.kind)}]</option>`;
+      }).join("");
+      if (prev && targetsCache.some((x) => x.profile.target_id === prev)) {
+        selectedTargetId = prev;
+      } else if (targetsCache.length > 0) {
+        selectedTargetId = targetsCache[0].profile.target_id;
+      }
+      sel.value = selectedTargetId;
+      renderSelectedTargetHealth();
     }
 
-    function markStage(stageId, cls) {
-      const el = document.getElementById(`stage-${stageId}`);
-      if (el) el.className = `stage ${cls}`;
+    function getSelectedTarget() {
+      return targetsCache.find((x) => x.profile.target_id === selectedTargetId);
     }
 
-    async function loadReport(threadId) {
-      const res = await fetch(`/runs/${threadId}/report`);
-      if (!res.ok) return;
-      const payload = await res.json();
-      renderReport(payload.report);
-      document.getElementById("reportSection").classList.remove("hidden");
-    }
+    function renderSelectedTargetHealth() {
+      const item = getSelectedTarget();
+      if (!item) return;
+      const p = item.profile;
+      const h = item.health;
+      document.getElementById("targetTitle").textContent = `${p.name}（${p.kind}）`;
+      const hb = document.getElementById("targetHealthBadge");
+      hb.textContent = h.available ? "ONLINE · 就绪" : `UNAVAILABLE${h.error ? ": " + h.error : ""}`;
+      hb.className = `badge ${h.available ? "ok" : "err"}`;
 
-    function renderReport(report) {
-      const db = report.baseline_dev_metrics;
-      const dt = report.best_dev_metrics;
-      const hb = report.baseline_holdout_metrics;
-      const ht = report.best_holdout_metrics;
+      const docTypes = h.details && h.details.doc_types
+        ? Object.entries(h.details.doc_types).map(([k, v]) => `${k}:${v}`).join(" · ")
+        : (h.details && h.details.chunk_512_count ? `chunk_512:${h.details.chunk_512_count} · chunk_1024:${h.details.chunk_1024_count}` : p.description);
 
-      const violated = dt.guardrail_violated || ht.guardrail_violated;
-      const gb = document.getElementById("guardrailBadge");
-      gb.textContent = violated ? "Guardrail: VIOLATED" : "Guardrail: PASS";
-      gb.className = `badge ${violated ? "rejected" : "approved"}`;
-
-      document.getElementById("kpiGrid").innerHTML = `
-        <div class="kpi">
-          <div class="label">Dev Composite Score</div>
-          <div class="value">${dt.composite_score.toFixed(4)} <span class="delta-pos" style="font-size:0.85rem;">(${(dt.composite_score - db.composite_score >= 0 ? "+" : "")}${(dt.composite_score - db.composite_score).toFixed(4)})</span></div>
+      document.getElementById("targetHealthGrid").innerHTML = `
+        <div class="env-box">
+          <div class="k">语料与索引</div>
+          <div class="v">${h.document_count || "-"} 文档</div>
+          <div class="k" style="margin-top:3px;">${esc(docTypes || "-")}</div>
         </div>
-        <div class="kpi">
-          <div class="label">Blind Holdout Score</div>
-          <div class="value">${ht.composite_score.toFixed(4)} <span class="delta-pos" style="font-size:0.85rem;">(${(ht.composite_score - hb.composite_score >= 0 ? "+" : "")}${(ht.composite_score - hb.composite_score).toFixed(4)})</span></div>
+        <div class="env-box">
+          <div class="k">向量模型 / 运行模式</div>
+          <div class="v">${esc(h.embedding_model || "-")} ${h.embedding_dim ? `(${h.embedding_dim}d)` : ""}</div>
+          <div class="k" style="margin-top:3px;">${esc((h.details && h.details.embedding_base_url) || (h.details && h.details.query_url) || "Local Qdrant + BM25")}</div>
         </div>
-        <div class="kpi">
-          <div class="label">Dev P95 Latency Delta</div>
-          <div class="value">${report.latency_delta_ms >= 0 ? "+" : ""}${report.latency_delta_ms.toFixed(1)} ms <span style="font-size:0.82rem;color:var(--muted);">(${report.latency_delta_pct >= 0 ? "+" : ""}${report.latency_delta_pct.toFixed(1)}%)</span></div>
+        <div class="env-box">
+          <div class="k">严格隔离评测集</div>
+          <div class="v">${h.dev_count} Dev / ${h.holdout_count} Blind Holdout</div>
+          <div class="k" style="margin-top:3px;">调优全程隔离 Holdout</div>
         </div>
-        <div class="kpi">
-          <div class="label">Dev Avg Tokens Delta</div>
-          <div class="value">${report.tokens_delta >= 0 ? "+" : ""}${report.tokens_delta.toFixed(1)} <span style="font-size:0.82rem;color:var(--muted);">(${report.tokens_delta_pct >= 0 ? "+" : ""}${report.tokens_delta_pct.toFixed(1)}%)</span></div>
+        <div class="env-box">
+          <div class="k">审批后自动落盘目标</div>
+          <div class="v">${esc(h.publish_destination || "-")}</div>
+          <div class="k" style="margin-top:3px;">${h.supports_source_patch ? "支持安全 JSON + 直写热更新/补丁" : "自动写出配置文件"}</div>
         </div>
       `;
 
-      const rows = [
-        ["Composite Score", "composite_score", 4],
-        ["Recall@K", "recall_at_k", 4],
-        ["MRR", "mrr", 4],
-        ["Faithfulness", "faithfulness", 4],
-        ["Abstain Accuracy", "abstain_accuracy", 4],
-        ["P95 Latency (ms)", "p95_latency_ms", 2],
-        ["Avg Total Tokens", "avg_total_tokens", 1],
-      ];
-      document.getElementById("metricsBody").innerHTML = rows.map(([label, key, d]) => {
-        const dv = dt[key] - db[key];
-        const hv = ht[key] - hb[key];
-        return `<tr>
-          <td>${label}</td>
-          <td>${db[key].toFixed(d)}</td>
-          <td><strong>${dt[key].toFixed(d)}</strong></td>
-          <td>${dv >= 0 ? "+" : ""}${dv.toFixed(d)}</td>
-          <td>${hb[key].toFixed(d)}</td>
-          <td><strong>${ht[key].toFixed(d)}</strong></td>
-          <td>${hv >= 0 ? "+" : ""}${hv.toFixed(d)}</td>
-        </tr>`;
-      }).join("");
-
-      document.getElementById("paramDiffs").innerHTML = report.param_diffs.length
-        ? report.param_diffs.map(p => `<div class="pill"><strong>${escapeHtml(p.param)}</strong>: ${escapeHtml(p.baseline)} → <span style="color:var(--green)">${escapeHtml(p.best)}</span></div>`).join("")
-        : `<div class="pill">No parameter changes</div>`;
-
-      const rounds = [...new Set([
-        ...report.specialist_traces.map(t => t.round_num),
-        ...report.arbitration_traces.map(a => a.round_num),
-      ])].sort((a, b) => a - b);
-
-      document.getElementById("agentTraces").innerHTML = rounds.map(r => {
-        const specs = report.specialist_traces.filter(t => t.round_num === r);
-        const arbs = report.arbitration_traces.filter(a => a.round_num === r);
-        const summary = report.round_summaries.find(s => s.round_num === r);
-        return `<details open>
-          <summary>Round ${r} — Best Dev Score: ${summary ? summary.best_dev_score.toFixed(4) : "-"} (Candidates: ${summary ? summary.candidate_count : 0})</summary>
-          <div class="trace-block">
-            ${specs.map(s => `
-              <div style="margin-bottom:10px;">
-                <strong>${escapeHtml(s.specialist)}</strong>
-                ${s.skipped
-                  ? `<span class="badge">SKIPPED</span> ${escapeHtml(s.skip_reason)}`
-                  : `<span class="badge">tool_steps=${s.tool_steps_used}</span> ${escapeHtml(s.rationale)}
-                     <div style="color:var(--muted);margin-top:4px;">Proposed: <code>${escapeHtml(JSON.stringify(s.proposed_changes))}</code></div>
-                     <ul style="margin:4px 0 0 18px;padding:0;">
-                       ${(s.tool_calls || []).map(tc => `<li><code>${escapeHtml(tc.tool_name)}</code>: ${escapeHtml(tc.result_summary)}</li>`).join("")}
-                     </ul>`
-                }
-              </div>
-            `).join("")}
-            ${arbs.map(a => `
-              <div style="margin-top:8px;">
-                <strong>budget_arbitrator</strong>: ${escapeHtml(a.summary)}
-                ${(a.conflicts || []).map(c => `
-                  <div class="conflict-box">
-                    <strong>${escapeHtml(c.conflict_type)}</strong>: ${escapeHtml(c.description)}<br/>
-                    <span style="color:var(--muted);">Strategy: ${escapeHtml(c.resolution_strategy)}</span>
-                  </div>
-                `).join("")}
-              </div>
-            `).join("")}
-          </div>
-        </details>`;
-      }).join("");
-
-      document.getElementById("badCases").innerHTML = (report.top_bad_cases || []).map(c => `
-        <div class="badcase-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span class="badge">${escapeHtml(c.sample_id)} · ${escapeHtml(c.failure_category || "CASE")}</span>
-            <strong>${c.baseline_score.toFixed(2)} → <span class="delta-pos">${c.best_score.toFixed(2)}</span></strong>
-          </div>
-          <div class="query">${escapeHtml(c.query)}</div>
-          <div style="color:var(--muted);font-size:0.78rem;">
-            Docs: <code>${escapeHtml(JSON.stringify(c.baseline_docs))}</code> → <code>${escapeHtml(JSON.stringify(c.best_docs))}</code>
-          </div>
-          <div class="ans-diff">
-            <div><strong style="color:var(--red);">Before:</strong> ${escapeHtml(c.baseline_answer.slice(0, 170))}</div>
-            <div style="margin-top:4px;"><strong style="color:var(--green);">After:</strong> ${escapeHtml(c.best_answer.slice(0, 170))}</div>
-          </div>
-        </div>
-      `).join("");
+      const chips = document.getElementById("presetChips");
+      chips.innerHTML = (h.preset_queries || []).map((q) =>
+        `<button class="btn-chip preset-q" data-q="${esc(q.query)}">${esc(q.label)}</button>`
+      ).join("");
+      chips.querySelectorAll(".preset-q").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.getElementById("liveQueryInput").value = btn.dataset.q;
+          runLiveQuery();
+        });
+      });
+      if (h.preset_queries && h.preset_queries.length > 0) {
+        document.getElementById("liveQueryInput").value = h.preset_queries[0].query;
+      }
+      document.getElementById("liveQueryResult").classList.add("hidden");
     }
 
     async function startRun() {
@@ -496,35 +529,37 @@
       renderStages();
       setStatus("running");
 
-      if (activeEventSource) {
-        activeEventSource.close();
-        activeEventSource = null;
-      }
+      if (activeEventSource) { activeEventSource.close(); activeEventSource = null; }
 
       const maxRounds = parseInt(document.getElementById("maxRounds").value, 10);
       const res = await fetch("/runs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ max_rounds: maxRounds }),
+        body: JSON.stringify({ target_id: selectedTargetId, max_rounds: maxRounds }),
       });
+      if (!res.ok) {
+        const err = await res.json();
+        setStatus("failed");
+        appendLog("error", err.detail || res.statusText);
+        startBtn.disabled = false;
+        return;
+      }
       const data = await res.json();
       currentThreadId = data.thread_id;
-      document.getElementById("threadLabel").textContent = `thread_id: ${currentThreadId}`;
+      document.getElementById("threadLabel").textContent = `thread_id: ${currentThreadId} (${data.target_id})`;
 
       const es = new EventSource(data.stream_url);
       activeEventSource = es;
 
       es.addEventListener("run_started", (e) => {
         const d = JSON.parse(e.data);
-        appendLog("workflow", `Started run ${d.thread_id} (max_rounds=${d.max_rounds})`);
+        appendLog("workflow", `Started target=${d.target_id} (max_rounds=${d.max_rounds})`);
       });
-
       es.addEventListener("node_progress", (e) => {
         const d = JSON.parse(e.data);
         markStage(d.node, "done");
         appendLog(d.node, d.detail || "completed");
       });
-
       es.addEventListener("awaiting_approval", async (e) => {
         const d = JSON.parse(e.data);
         markStage("human_approval", "waiting");
@@ -532,10 +567,16 @@
         appendLog("human_approval", `Paused at interrupt(). ${d.stop_reason || ""}`);
         es.close();
         await loadReport(currentThreadId);
+        const sel = getSelectedTarget();
+        const modeSel = document.getElementById("applyModeSelect");
+        if (sel && sel.health.supports_source_patch) {
+          modeSel.classList.remove("hidden");
+        } else {
+          modeSel.classList.add("hidden");
+        }
         document.getElementById("approvalBanner").classList.add("visible");
         startBtn.disabled = false;
       });
-
       es.addEventListener("run_error", (e) => {
         const d = JSON.parse(e.data);
         setStatus("failed");
@@ -545,37 +586,411 @@
       });
     }
 
+    async function loadReport(threadId) {
+      const res = await fetch(`/runs/${threadId}/report`);
+      if (!res.ok) return;
+      currentReportPayload = await res.json();
+      renderReport(currentReportPayload);
+      document.getElementById("reportSection").classList.remove("hidden");
+    }
+
+    function renderHitsHtml(hits, emptyText) {
+      if (!hits || hits.length === 0) {
+        return `<div style="color:var(--muted);font-size:0.78rem;margin-top:6px;">${esc(emptyText)}</div>`;
+      }
+      return hits.map((h, i) => `
+        <div class="hit-item">
+          <div>
+            <strong>#${i + 1} ${esc(h.doc_id)}</strong>
+            <span class="badge">${esc(h.doc_type)}</span>
+            ${h.rescued_by_fts ? `<span class="badge ok">FTS Rescue</span>` : ""}
+          </div>
+          <div style="color:var(--accent);font-family:monospace;margin:2px 0;">
+            score=${Number(h.score).toFixed(4)} (vec=${Number(h.vector_score).toFixed(4)}, fts=${Number(h.text_score).toFixed(4)})
+          </div>
+          <div style="color:var(--muted);">${esc(h.title)}</div>
+          <div style="color:#cbd5e1;margin-top:2px;">${esc(h.content_preview)}</div>
+        </div>
+      `).join("");
+    }
+
+    function renderReport(payload) {
+      const report = payload.report;
+      const extras = payload.extras || {};
+      const db = report.baseline_dev_metrics;
+      const dt = report.best_dev_metrics;
+      const hb = report.baseline_holdout_metrics;
+      const ht = report.best_holdout_metrics;
+
+      const violated = dt.guardrail_violated || ht.guardrail_violated;
+      const gb = document.getElementById("guardrailBadge");
+      gb.textContent = violated ? "Guardrail: VIOLATED" : "Guardrail: PASS";
+      gb.className = `badge ${violated ? "err" : "ok"}`;
+
+      const embedInfo = dt.embed_p95_ms ? ` · Embed P95: ${Number(dt.embed_p95_ms).toFixed(1)} ms` : "";
+      document.getElementById("kpiGrid").innerHTML = `
+        <div class="kpi">
+          <div class="label">Dev Composite (${dt.sample_count} 题)</div>
+          <div class="value">${db.composite_score.toFixed(4)} → <span class="pos">${dt.composite_score.toFixed(4)}</span></div>
+          <div class="sub">Delta ${(dt.composite_score - db.composite_score >= 0 ? "+" : "")}${(dt.composite_score - db.composite_score).toFixed(4)}</div>
+        </div>
+        <div class="kpi">
+          <div class="label">Blind Holdout (${ht.sample_count} 题)</div>
+          <div class="value">${hb.composite_score.toFixed(4)} → <span class="pos">${ht.composite_score.toFixed(4)}</span></div>
+          <div class="sub">Abstain ${(ht.abstain_accuracy * 100).toFixed(1)}%</div>
+        </div>
+        <div class="kpi">
+          <div class="label">Search / Pipeline P95</div>
+          <div class="value">${dt.p95_latency_ms.toFixed(1)} ms</div>
+          <div class="sub">${report.latency_delta_ms >= 0 ? "+" : ""}${report.latency_delta_ms.toFixed(1)} ms${embedInfo}</div>
+        </div>
+        <div class="kpi">
+          <div class="label">Context / Tokens 变化</div>
+          <div class="value">${dt.avg_total_tokens.toFixed(1)}</div>
+          <div class="sub">${report.tokens_delta >= 0 ? "+" : ""}${report.tokens_delta.toFixed(1)} (${report.tokens_delta_pct >= 0 ? "+" : ""}${report.tokens_delta_pct.toFixed(1)}%)</div>
+        </div>
+      `;
+
+      const faithLabel = dt.faithfulness_mode === "e2e_judged"
+        ? "Faithfulness (E2E Judged)"
+        : "Faithfulness / TermCov";
+      const rows = [
+        ["Composite Score", "composite_score", 4],
+        ["Recall / Hit Rate", "recall_at_k", 4],
+        ["MRR", "mrr", 4],
+        [faithLabel, "faithfulness", 4],
+        ["Abstain Accuracy", "abstain_accuracy", 4],
+        ["P95 Latency (ms)", "p95_latency_ms", 2],
+        ["Avg Total Tokens", "avg_total_tokens", 1],
+      ];
+      document.getElementById("metricsBody").innerHTML = rows.map(([label, k, d]) => {
+        const dv = dt[k] - db[k];
+        const hv = ht[k] - hb[k];
+        return `<tr>
+          <td>${label}</td>
+          <td>${db[k].toFixed(d)}</td>
+          <td><strong>${dt[k].toFixed(d)}</strong></td>
+          <td>${dv >= 0 ? "+" : ""}${dv.toFixed(d)}</td>
+          <td>${hb[k].toFixed(d)}</td>
+          <td><strong>${ht[k].toFixed(d)}</strong></td>
+          <td>${hv >= 0 ? "+" : ""}${hv.toFixed(d)}</td>
+        </tr>`;
+      }).join("");
+
+      document.getElementById("paramDiffs").innerHTML = report.param_diffs.length
+        ? report.param_diffs.map((p) => `<div class="pill"><strong>${esc(p.param)}</strong>: ${esc(p.baseline)} → <span class="pos">${esc(p.best)}</span></div>`).join("")
+        : `<div class="pill">无参数变更</div>`;
+
+      // Optional Score Margin chart (external targets)
+      const marginCard = document.getElementById("marginCard");
+      if (extras.score_distribution && extras.score_distribution.length > 0) {
+        marginCard.classList.remove("hidden");
+        const baseTh = Number(report.baseline_config.min_vector_score || 0.47);
+        const optTh = Number(report.best_config.min_vector_score || 0.45);
+        document.getElementById("marginLegend").textContent = `红线=基线 minVectorScore (${baseTh}) · 绿线=优化 minVectorScore (${optTh})`;
+        document.getElementById("marginChart").innerHTML = extras.score_distribution.map((row) => {
+          const w = Math.min(100, Math.max(2, row.top_vector_score * 100));
+          const cls = row.category === "negative" ? "neg-bar" : (row.baseline_hit ? "pos-bar" : "pos-miss");
+          return `
+            <div class="bar-row" title="${esc(row.query)}">
+              <span>${esc(row.sample_id)} <small style="color:var(--muted);">${row.split === "holdout" ? "H" : "D"}</small></span>
+              <div class="bar-track">
+                <div class="bar-fill ${cls}" style="width:${w.toFixed(1)}%"></div>
+                <div class="threshold-line" style="left:${(baseTh * 100).toFixed(1)}%;background:var(--red);"></div>
+                <div class="threshold-line" style="left:${(optTh * 100).toFixed(1)}%;background:var(--green);"></div>
+              </div>
+              <span style="text-align:right;color:${cls === "pos-miss" ? "var(--red)" : "var(--text)"}">${row.top_vector_score.toFixed(3)}</span>
+            </div>
+          `;
+        }).join("");
+      } else {
+        marginCard.classList.add("hidden");
+      }
+
+      // Optional Optimization Plan & Patch
+      const planCard = document.getElementById("planCard");
+      if (extras.optimization_plan && extras.optimization_plan.length > 0) {
+        planCard.classList.remove("hidden");
+        document.getElementById("planGrid").innerHTML = extras.optimization_plan.map((item) => `
+          <div class="plan-card ${esc(item.priority)}">
+            <span class="badge ${item.priority === "P0" ? "err" : "warn"}">${esc(item.priority)} · ${esc(item.failure_category)}</span>
+            <h3>${esc(item.title)}</h3>
+            <p><strong>根因:</strong> ${esc(item.root_cause)}</p>
+            <p><strong>建议改动:</strong> ${esc(item.recommended_change)}</p>
+            <p><strong>实测收益:</strong> <span class="pos">${esc(item.measured_impact)}</span></p>
+          </div>
+        `).join("");
+        document.getElementById("patchCode").textContent = extras.config_patch || "";
+      } else {
+        planCard.classList.add("hidden");
+      }
+
+      // Multi-agent traces
+      const rounds = [...new Set([
+        ...(report.specialist_traces || []).map((t) => t.round_num),
+        ...(report.arbitration_traces || []).map((a) => a.round_num),
+      ])].sort((a, b) => a - b);
+
+      document.getElementById("agentTraces").innerHTML = rounds.map((r) => {
+        const specs = (report.specialist_traces || []).filter((t) => t.round_num === r);
+        const arbs = (report.arbitration_traces || []).filter((a) => a.round_num === r);
+        const summary = (report.round_summaries || []).find((s) => s.round_num === r);
+        return `<details open>
+          <summary>Round ${r} — Best Dev Score: ${summary ? summary.best_dev_score.toFixed(4) : "-"} (Candidates: ${summary ? summary.candidate_count : 0})</summary>
+          <div style="margin-top:8px;font-size:0.84rem;">
+            ${specs.map((s) => `
+              <div style="margin-bottom:8px;">
+                <strong>${esc(s.specialist)}</strong>
+                ${s.reasoning_mode ? `<span class="badge ${s.reasoning_mode === "llm" ? "ok" : "purple"}">${esc(s.reasoning_mode.toUpperCase())}</span>` : ""}
+                ${s.skipped
+                  ? `<span class="badge">SKIPPED</span> ${esc(s.skip_reason)}`
+                  : `<span class="badge info">tool_steps=${s.tool_steps_used}</span> ${esc(s.rationale)}
+                     <div style="color:var(--muted);margin-top:3px;">Proposed: <code>${esc(JSON.stringify(s.proposed_changes))}</code></div>
+                     <ul style="margin:4px 0 0 18px;padding:0;">
+                       ${(s.tool_calls || []).map((tc) => `<li><code>${esc(tc.tool_name)}</code>: ${esc(tc.result_summary)}</li>`).join("")}
+                     </ul>`
+                }
+              </div>
+            `).join("")}
+            ${arbs.map((a) => `
+              <div>
+                <strong>budget_arbitrator</strong> ${a.reasoning_mode ? `<span class="badge ${a.reasoning_mode === "llm" ? "ok" : "purple"}">${esc(a.reasoning_mode.toUpperCase())}</span>` : ""}: ${esc(a.summary)}
+                ${(a.conflicts || []).map((c) => `
+                  <div class="conflict-box">
+                    <strong>${esc(c.conflict_type)}</strong>: ${esc(c.description)}<br/>
+                    <span style="color:var(--muted);">Strategy: ${esc(c.resolution_strategy)}</span>
+                  </div>
+                `).join("")}
+              </div>
+            `).join("")}
+          </div>
+        </details>`;
+      }).join("");
+
+      renderBadCasesOrTraces();
+    }
+
+    function renderBadCasesOrTraces() {
+      if (!currentReportPayload) return;
+      const report = currentReportPayload.report;
+      const extras = currentReportPayload.extras || {};
+      const filterBar = document.getElementById("traceFilters");
+      const box = document.getElementById("badCases");
+
+      if (extras.baseline_traces && extras.baseline_traces.length > 0) {
+        filterBar.classList.remove("hidden");
+        const tunedMap = Object.fromEntries((extras.tuned_traces || []).map((t) => [t.sample_id, t]));
+        let items = extras.baseline_traces;
+        if (currentTraceFilter === "bad") {
+          items = items.filter((t) => {
+            const a = tunedMap[t.sample_id];
+            return t.failure_category !== null || (a && a.term_coverage !== t.term_coverage);
+          });
+        } else if (currentTraceFilter === "dev") {
+          items = items.filter((t) => t.split === "dev");
+        } else if (currentTraceFilter === "holdout") {
+          items = items.filter((t) => t.split === "holdout");
+        } else if (currentTraceFilter === "negative") {
+          items = items.filter((t) => t.category === "negative");
+        }
+        box.className = "";
+        box.innerHTML = items.map((b) => {
+          const a = tunedMap[b.sample_id] || b;
+          return `
+            <div class="badcase-card" style="margin-bottom:10px;">
+              <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:5px;">
+                <div>
+                  <span class="badge info">${esc(b.sample_id)}</span>
+                  <span class="badge ${b.split === "holdout" ? "purple" : ""}">${esc(b.split.toUpperCase())}</span>
+                  ${b.failure_category ? `<span class="badge err">${esc(b.failure_category)}</span>` : `<span class="badge ok">PASS</span>`}
+                </div>
+                <span style="font-family:monospace;">TermCov ${(b.term_coverage * 100).toFixed(0)}% → <strong class="pos">${(a.term_coverage * 100).toFixed(0)}%</strong>${a.faithfulness !== null && a.faithfulness !== undefined ? ` · Faith ${(Number(b.faithfulness || 0) * 100).toFixed(0)}% → <strong class="pos">${(Number(a.faithfulness) * 100).toFixed(0)}%</strong>` : ""}</span>
+              </div>
+              <div style="font-weight:600;">${esc(b.query)}</div>
+              ${b.failure_detail ? `<div style="color:var(--amber);font-size:0.78rem;margin-top:3px;">${esc(b.failure_detail)}</div>` : ""}
+              <div class="compare-cols">
+                <div class="hit-col">
+                  <div style="color:var(--muted);font-weight:600;">Baseline (${b.hits.length} hits)</div>
+                  ${b.answer ? `<div style="margin:4px 0;font-size:0.78rem;"><strong>Answer:</strong> ${esc(b.answer.slice(0, 180))}</div>` : ""}
+                  ${renderHitsHtml(b.hits, b.category === "negative" ? "返回 0 条（正确拒答）" : "未达阈值，返回 0 条（漏召回）")}
+                </div>
+                <div class="hit-col">
+                  <div style="color:var(--green);font-weight:600;">Best (${a.hits.length} hits)</div>
+                  ${a.answer ? `<div style="margin:4px 0;font-size:0.78rem;"><strong>Answer:</strong> ${esc(a.answer.slice(0, 180))}</div>` : ""}
+                  ${renderHitsHtml(a.hits, a.category === "negative" ? "返回 0 条（正确拒答）" : "返回 0 条")}
+                </div>
+              </div>
+            </div>
+          `;
+        }).join("") || `<div style="color:var(--muted);">当前筛选无记录。</div>`;
+      } else {
+        filterBar.classList.add("hidden");
+        box.className = "badcase-grid";
+        box.innerHTML = (report.top_bad_cases || []).map((c) => `
+          <div class="badcase-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <span class="badge">${esc(c.sample_id)} · ${esc(c.failure_category || "CASE")}</span>
+              <strong>${c.baseline_score.toFixed(2)} → <span class="pos">${c.best_score.toFixed(2)}</span></strong>
+            </div>
+            <div style="font-weight:600;margin:6px 0;">${esc(c.query)}</div>
+            <div style="color:var(--muted);font-size:0.76rem;">Docs: <code>${esc(JSON.stringify(c.baseline_docs))}</code> → <code>${esc(JSON.stringify(c.best_docs))}</code></div>
+            <div class="hit-col" style="margin-top:6px;font-size:0.78rem;">
+              <div><strong class="neg">Before:</strong> ${esc(c.baseline_answer.slice(0, 160))}</div>
+              <div style="margin-top:4px;"><strong class="pos">After:</strong> ${esc(c.best_answer.slice(0, 160))}</div>
+            </div>
+          </div>
+        `).join("");
+      }
+    }
+
     async function submitApproval(approved) {
       if (!currentThreadId) return;
       document.getElementById("approveBtn").disabled = true;
       document.getElementById("rejectBtn").disabled = true;
       const reviewer = document.getElementById("reviewerInput").value.trim() || "web-reviewer";
+      const modeSel = document.getElementById("applyModeSelect");
+      const apply_mode = modeSel.classList.contains("hidden") ? "config_file" : modeSel.value;
 
       const res = await fetch(`/runs/${currentThreadId}/approve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ approved, reviewer }),
+        body: JSON.stringify({ approved, reviewer, apply_mode }),
       });
       const data = await res.json();
       markStage("human_approval", "done");
       markStage("publish_config", "done");
       setStatus(data.status);
       document.getElementById("approvalBanner").classList.remove("visible");
-      appendLog(
-        "publish_config",
-        approved
-          ? `APPROVED by ${reviewer} — published ${data.published_config_path}`
-          : `REJECTED by ${reviewer} — rolled back to baseline`
-      );
-      if (data.report) renderReport(data.report);
+      const summary = data.apply_result
+        ? data.apply_result.summary
+        : (approved ? `Published ${data.published_config_path}` : "Rejected — rolled back to baseline");
+      appendLog("publish_config", `${approved ? "APPROVED" : "REJECTED"} by ${reviewer}: ${summary}`);
+      if (data.report) {
+        currentReportPayload = { ...currentReportPayload, status: data.status, report: data.report, apply_result: data.apply_result };
+        renderReport(currentReportPayload);
+      }
+      await loadTargets(true);
       document.getElementById("approveBtn").disabled = false;
       document.getElementById("rejectBtn").disabled = false;
     }
 
+    async function runLiveQuery() {
+      const q = document.getElementById("liveQueryInput").value.trim();
+      if (!q) return;
+      const btn = document.getElementById("liveQueryBtn");
+      const timing = document.getElementById("liveQueryTiming");
+      btn.disabled = true;
+      timing.textContent = "查询中...";
+      try {
+        const res = await fetch(`/targets/${selectedTargetId}/query`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: q }),
+        });
+        if (!res.ok) {
+          const err = await res.json();
+          alert(`查询失败: ${err.detail || res.statusText}`);
+          return;
+        }
+        const d = await res.json();
+        timing.textContent = `${d.embed_ms ? `Embed ${d.embed_ms.toFixed(1)} ms · ` : ""}Base ${d.baseline.search_ms.toFixed(1)} ms · Tuned ${d.tuned.search_ms.toFixed(1)} ms`;
+        const box = document.getElementById("liveQueryResult");
+        box.classList.remove("hidden");
+        box.innerHTML = `
+          <div class="compare-cols">
+            <div class="hit-col">
+              <div style="font-weight:600;color:var(--muted);">Baseline (${d.baseline.hit_count} hits)</div>
+              ${d.baseline.answer ? `<div style="margin:4px 0;font-size:0.8rem;"><strong>Answer:</strong> ${esc(d.baseline.answer.slice(0, 200))}</div>` : ""}
+              ${renderHitsHtml(d.baseline.hits, "返回 0 条（未达阈值或拒答）")}
+            </div>
+            <div class="hit-col">
+              <div style="font-weight:600;color:var(--green);">Tuned (${d.tuned.hit_count} hits)</div>
+              ${d.tuned.answer ? `<div style="margin:4px 0;font-size:0.8rem;"><strong>Answer:</strong> ${esc(d.tuned.answer.slice(0, 200))}</div>` : ""}
+              ${renderHitsHtml(d.tuned.hits, "返回 0 条（安全拒答）")}
+            </div>
+          </div>
+        `;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function saveNewTarget() {
+      const kind = document.getElementById("newTargetKind").value;
+      const target_id = document.getElementById("newTargetId").value.trim();
+      const name = document.getElementById("newTargetName").value.trim();
+      const dataset_path = document.getElementById("newDatasetPath").value.trim();
+      if (!target_id || !name || !dataset_path) {
+        alert("请填写 Target ID、名称和评测集路径");
+        return;
+      }
+      const settings = { dataset_path };
+      if (kind === "http_rag") {
+        settings.query_url = document.getElementById("newQueryUrl").value.trim();
+        const apply_url = document.getElementById("newApplyUrl").value.trim();
+        if (apply_url) settings.apply_url = apply_url;
+      } else {
+        settings.db_path = document.getElementById("newDbPath").value.trim();
+        settings.embedding_base_url = document.getElementById("newEmbUrl").value.trim();
+        settings.embedding_model = document.getElementById("newEmbModel").value.trim();
+        settings.generate_answers = document.getElementById("newGenAnswers").checked;
+      }
+      const res = await fetch("/targets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target_id, name, kind, settings }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        alert(`注册失败: ${err.detail || res.statusText}`);
+        return;
+      }
+      selectedTargetId = target_id;
+      document.getElementById("addTargetModal").classList.remove("open");
+      await loadTargets(true);
+    }
+
+    document.getElementById("targetSelect").addEventListener("change", (e) => {
+      selectedTargetId = e.target.value;
+      renderSelectedTargetHealth();
+    });
     document.getElementById("startBtn").addEventListener("click", startRun);
     document.getElementById("approveBtn").addEventListener("click", () => submitApproval(true));
     document.getElementById("rejectBtn").addEventListener("click", () => submitApproval(false));
+    document.getElementById("liveQueryBtn").addEventListener("click", runLiveQuery);
+    document.getElementById("copyPatchBtn").addEventListener("click", async () => {
+      const txt = document.getElementById("patchCode").textContent;
+      if (txt) {
+        await navigator.clipboard.writeText(txt);
+        const b = document.getElementById("copyPatchBtn");
+        b.textContent = "已复制";
+        setTimeout(() => { b.textContent = "复制配置 / 补丁"; }, 1600);
+      }
+    });
+    document.getElementById("traceFilters").querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.getElementById("traceFilters").querySelectorAll("button").forEach((x) => x.classList.remove("active"));
+        btn.classList.add("active");
+        currentTraceFilter = btn.dataset.filter;
+        renderBadCasesOrTraces();
+      });
+    });
+
+    document.getElementById("openAddModalBtn").addEventListener("click", () => {
+      document.getElementById("addTargetModal").classList.add("open");
+    });
+    document.getElementById("closeModalBtn").addEventListener("click", () => {
+      document.getElementById("addTargetModal").classList.remove("open");
+    });
+    document.getElementById("newTargetKind").addEventListener("change", (e) => {
+      const isHttp = e.target.value === "http_rag";
+      document.getElementById("httpFields").classList.toggle("hidden", !isHttp);
+      document.getElementById("sqliteFields").classList.toggle("hidden", isHttp);
+    });
+    document.getElementById("saveTargetBtn").addEventListener("click", saveNewTarget);
+
     renderStages();
+    loadTargets();
   </script>
 </body>
 </html>

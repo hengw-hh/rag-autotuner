@@ -132,6 +132,7 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
             specialist=proposal.specialist,
             skipped=proposal.skipped,
             skip_reason=proposal.skip_reason,
+            reasoning_mode=proposal.reasoning_mode,
             tool_steps_used=proposal.tool_steps_used,
             tool_calls=[tc.model_dump(mode="json") for tc in proposal.tool_calls],
             proposed_changes=dict(proposal.proposed_changes),
@@ -156,6 +157,7 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
             specialist=proposal.specialist,
             skipped=proposal.skipped,
             skip_reason=proposal.skip_reason,
+            reasoning_mode=proposal.reasoning_mode,
             tool_steps_used=proposal.tool_steps_used,
             tool_calls=[tc.model_dump(mode="json") for tc in proposal.tool_calls],
             proposed_changes=dict(proposal.proposed_changes),
@@ -191,9 +193,11 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
             retrieval_proposal=retrieval_prop,
             grounding_proposal=grounding_prop,
             tested_fingerprints=tested,
+            clients=eval_runner.pipeline.clients,
         )
         trace = ArbitrationTraceEntry(
             round_num=arb.round_num,
+            reasoning_mode=arb.reasoning_mode,
             conflicts=[c.model_dump(mode="json") for c in arb.conflicts],
             selected_candidates=[
                 {
@@ -300,9 +304,7 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
 
         no_improve_streak = 0 if improved else int(state.get("no_improve_streak", 0)) + 1
 
-        remaining_failures = sum(
-            1 for s in best_samples if s.get("failure_category") is not None
-        )
+        remaining_failures = sum(1 for s in best_samples if s.get("failure_category") is not None)
 
         stop_reason = ""
         if round_num >= max_rounds:
@@ -312,9 +314,7 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
                 f"Early stopped at round {round_num}: score improvement delta < {min_delta:.3f}."
             )
         elif remaining_failures == 0 and float(best_metrics["composite_score"]) >= 0.98:
-            stop_reason = (
-                f"Converged cleanly at round {round_num} with 0 remaining Dev failures."
-            )
+            stop_reason = f"Converged cleanly at round {round_num} with 0 remaining Dev failures."
 
         summary = RoundSummary(
             round_num=round_num,
@@ -382,8 +382,7 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
                 SpecialistTraceEntry.model_validate(t) for t in state.get("specialist_traces", [])
             ],
             arbitration_traces=[
-                ArbitrationTraceEntry.model_validate(a)
-                for a in state.get("arbitration_traces", [])
+                ArbitrationTraceEntry.model_validate(a) for a in state.get("arbitration_traces", [])
             ],
             stop_reason=str(state.get("stop_reason", "")),
             approval_status="pending",

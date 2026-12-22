@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 from langgraph.graph import END, START, StateGraph
 
 from src.graph.tools import GROUNDING_TOOLS
+from src.rag_engine.clients import ModelClients, get_model_clients
 from src.rag_engine.pipeline import RAGPipeline
 from src.schemas.eval import BadCaseDiagnosis, FailureCategory
 from src.schemas.multi_agent import SpecialistProposal, SpecialistState, ToolCallRecord
@@ -16,8 +18,26 @@ MAX_TOOL_STEPS = 2
 OWNED_GROUNDING_PARAMS = frozenset({"rerank_top_k", "rerank_threshold", "max_context_tokens"})
 
 
-def build_grounding_specialist_graph(pipeline: RAGPipeline | None = None) -> Any:
+def _sanitize_grounding_changes(raw_changes: dict[str, Any]) -> dict[str, Any]:
+    """Enforce grounding parameter ownership and schema bounds at the LLM boundary."""
+    cleaned: dict[str, Any] = {}
+    if "rerank_top_k" in raw_changes:
+        cleaned["rerank_top_k"] = max(1, min(10, int(raw_changes["rerank_top_k"])))
+    if "rerank_threshold" in raw_changes:
+        cleaned["rerank_threshold"] = round(
+            max(0.0, min(1.0, float(raw_changes["rerank_threshold"]))), 2
+        )
+    if "max_context_tokens" in raw_changes:
+        cleaned["max_context_tokens"] = max(500, min(4000, int(raw_changes["max_context_tokens"])))
+    return {k: v for k, v in cleaned.items() if k in OWNED_GROUNDING_PARAMS}
+
+
+def build_grounding_specialist_graph(
+    pipeline: RAGPipeline | None = None,
+    clients: ModelClients | None = None,
+) -> Any:
     """Compile the bounded Grounding Specialist LangGraph subgraph."""
+    resolved_clients = clients or (pipeline.clients if pipeline else get_model_clients())
 
     def analyze_node(state: SpecialistState) -> dict[str, Any]:
         bad_cases = list(state.get("bad_cases", []))[:MAX_SPECIALIST_BAD_CASES]
@@ -38,9 +58,7 @@ def build_grounding_specialist_graph(pipeline: RAGPipeline | None = None) -> Any
             if c.get("failure_category") == FailureCategory.HALLUCINATION_OR_ABSTAIN_FAIL.value
         ]
         noise_cases = [
-            c
-            for c in bad_cases
-            if c.get("failure_category") == FailureCategory.RANKING_NOISE.value
+            c for c in bad_cases if c.get("failure_category") == FailureCategory.RANKING_NOISE.value
         ]
 
         # Step 1: inspect rerank score distribution to locate clean cutoff threshold
@@ -215,7 +233,71 @@ def build_grounding_specialist_graph(pipeline: RAGPipeline | None = None) -> Any
                 "so top grounded chunks are not truncated mid-procedure."
             )
 
-        proposed = {k: v for k, v in proposed.items() if k in OWNED_GROUNDING_PARAMS}
+        proposed = _sanitize_grounding_changes(proposed)
+        rationale = " ".join(rationale_parts) or "Maintain current grounding parameters."
+        tool_records = [
+            ToolCallRecord(
+                step=int(o["step"]),
+                tool_name=str(o["tool_name"]),
+                arguments=dict(o.get("arguments", {})),
+                result_summary=str(o.get("result_summary", "")),
+                raw_result=dict(o.get("raw_result", {})),
+            )
+            for o in tool_outputs[:MAX_TOOL_STEPS]
+        ]
+        confidence = 0.90 if tool_records else 0.75
+        reasoning_mode: Literal["deterministic_mock", "llm", "llm_fallback"] = "deterministic_mock"
+
+        if not resolved_clients.mock_mode:
+            sys_prompt = (
+                "You are the Grounding Specialist in a multi-agent RAG auto-tuning system. "
+                "Analyze RANKING_NOISE and HALLUCINATION_OR_ABSTAIN_FAIL bad cases plus tool "
+                "outputs. You may ONLY propose changes from: rerank_top_k (1..10), "
+                "rerank_threshold (0.0..1.0), max_context_tokens (500..4000). Return strictly "
+                "JSON with keys: proposed_changes (object), rationale (string), "
+                "confidence (0.0..1.0)."
+            )
+            user_payload = {
+                "current_config": current_cfg,
+                "bad_cases": [
+                    {
+                        "sample_id": c.get("sample_id"),
+                        "query": c.get("query"),
+                        "is_unanswerable": c.get("is_unanswerable"),
+                        "abstained": c.get("abstained"),
+                        "faithfulness": c.get("faithfulness"),
+                        "failure_category": c.get("failure_category"),
+                    }
+                    for c in bad_cases
+                ],
+                "tool_evidence": [
+                    {
+                        "tool": o.get("tool_name"),
+                        "summary": o.get("result_summary"),
+                    }
+                    for o in tool_outputs[:MAX_TOOL_STEPS]
+                ],
+            }
+            try:
+                llm_out = resolved_clients.structured_chat(
+                    sys_prompt,
+                    json.dumps(user_payload, ensure_ascii=False),
+                )
+                raw_prop = llm_out.get("proposed_changes")
+                if isinstance(raw_prop, dict):
+                    llm_clean = _sanitize_grounding_changes(raw_prop)
+                    if llm_clean:
+                        proposed = llm_clean
+                        rationale = str(llm_out.get("rationale") or rationale)
+                        conf_val = float(llm_out.get("confidence", confidence))
+                        confidence = round(max(0.0, min(1.0, conf_val)), 2)
+                        reasoning_mode = "llm"
+                    else:
+                        reasoning_mode = "llm_fallback"
+                else:
+                    reasoning_mode = "llm_fallback"
+            except Exception:
+                reasoning_mode = "llm_fallback"
 
         handled_cats = sorted(
             {FailureCategory(c["failure_category"]) for c in bad_cases},
@@ -237,21 +319,11 @@ def build_grounding_specialist_graph(pipeline: RAGPipeline | None = None) -> Any
             for c in bad_cases[:4]
         ]
 
-        tool_records = [
-            ToolCallRecord(
-                step=int(o["step"]),
-                tool_name=str(o["tool_name"]),
-                arguments=dict(o.get("arguments", {})),
-                result_summary=str(o.get("result_summary", "")),
-                raw_result=dict(o.get("raw_result", {})),
-            )
-            for o in tool_outputs[:MAX_TOOL_STEPS]
-        ]
-
         proposal = SpecialistProposal(
             specialist="grounding_specialist",
             round_num=round_num,
             skipped=False,
+            reasoning_mode=reasoning_mode,
             handled_categories=handled_cats,
             inspected_sample_count=len(bad_cases),
             tool_steps_used=len(tool_records),
@@ -259,8 +331,8 @@ def build_grounding_specialist_graph(pipeline: RAGPipeline | None = None) -> Any
             proposed_changes=proposed,
             expected_latency_delta_ms=round(expected_latency_delta, 2),
             expected_token_delta=round(expected_token_delta, 2),
-            rationale=" ".join(rationale_parts) or "Maintain current grounding parameters.",
-            confidence=0.90 if tool_records else 0.75,
+            rationale=rationale,
+            confidence=confidence,
             diagnoses=diagnoses,
         )
         return {"proposal": proposal.model_dump(mode="json")}
@@ -286,10 +358,11 @@ def run_grounding_specialist(
     current_config: dict[str, Any],
     bad_cases: list[dict[str, Any]],
     pipeline: RAGPipeline | None = None,
+    clients: ModelClients | None = None,
     max_tool_steps: int = MAX_TOOL_STEPS,
 ) -> SpecialistProposal:
     """Invoke the compiled Grounding Specialist subgraph with strictly isolated private state."""
-    subgraph = build_grounding_specialist_graph(pipeline=pipeline)
+    subgraph = build_grounding_specialist_graph(pipeline=pipeline, clients=clients)
     private_input: SpecialistState = {
         "round_num": round_num,
         "specialist_name": "grounding_specialist",

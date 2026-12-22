@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 from langgraph.graph import END, START, StateGraph
 
 from src.graph.tools import RETRIEVAL_TOOLS
+from src.rag_engine.clients import ModelClients, get_model_clients
 from src.rag_engine.indexer import DualIndexStore
 from src.rag_engine.pipeline import RAGPipeline
 from src.schemas.eval import BadCaseDiagnosis, FailureCategory
@@ -19,11 +21,36 @@ OWNED_RETRIEVAL_PARAMS = frozenset(
 )
 
 
+def _sanitize_retrieval_changes(raw_changes: dict[str, Any]) -> dict[str, Any]:
+    """Enforce parameter ownership, valid bounds, and weight sum=1.0 at the LLM boundary."""
+    cleaned: dict[str, Any] = {}
+    if "index_profile" in raw_changes and raw_changes["index_profile"] in (
+        "chunk_512",
+        "chunk_1024",
+    ):
+        cleaned["index_profile"] = str(raw_changes["index_profile"])
+    if "bm25_weight" in raw_changes:
+        bm25 = round(max(0.0, min(1.0, float(raw_changes["bm25_weight"]))), 2)
+        cleaned["bm25_weight"] = bm25
+        cleaned["vector_weight"] = round(1.0 - bm25, 2)
+    elif "vector_weight" in raw_changes:
+        vec = round(max(0.0, min(1.0, float(raw_changes["vector_weight"]))), 2)
+        cleaned["vector_weight"] = vec
+        cleaned["bm25_weight"] = round(1.0 - vec, 2)
+    if "recall_top_k" in raw_changes:
+        cleaned["recall_top_k"] = max(5, min(30, int(raw_changes["recall_top_k"])))
+    if "enable_query_rewrite" in raw_changes:
+        cleaned["enable_query_rewrite"] = bool(raw_changes["enable_query_rewrite"])
+    return {k: v for k, v in cleaned.items() if k in OWNED_RETRIEVAL_PARAMS}
+
+
 def build_retrieval_specialist_graph(
     pipeline: RAGPipeline | None = None,
     store: DualIndexStore | None = None,
+    clients: ModelClients | None = None,
 ) -> Any:
     """Compile the bounded Retrieval Specialist LangGraph subgraph."""
+    resolved_clients = clients or (pipeline.clients if pipeline else get_model_clients())
 
     def analyze_node(state: SpecialistState) -> dict[str, Any]:
         bad_cases = list(state.get("bad_cases", []))[:MAX_SPECIALIST_BAD_CASES]
@@ -226,7 +253,60 @@ def build_retrieval_specialist_graph(
             )
 
         # Enforce strict parameter ownership
-        proposed = {k: v for k, v in proposed.items() if k in OWNED_RETRIEVAL_PARAMS}
+        proposed = _sanitize_retrieval_changes(proposed)
+        rationale = " ".join(rationale_parts) or "Maintain current retrieval settings."
+        confidence = 0.86 if tool_records_raw(tool_outputs) else 0.72
+        reasoning_mode: Literal["deterministic_mock", "llm", "llm_fallback"] = "deterministic_mock"
+
+        if not resolved_clients.mock_mode:
+            sys_prompt = (
+                "You are the Retrieval Specialist in a multi-agent RAG auto-tuning system. "
+                "Analyze the TERM_MISS / CHUNK_SPLIT bad cases and diagnostic tool outputs. "
+                "You may ONLY propose changes from: index_profile ('chunk_512'|'chunk_1024'), "
+                "bm25_weight (0.0..1.0), vector_weight (1-bm25_weight), recall_top_k (5..30), "
+                "enable_query_rewrite (bool). Return strictly JSON with keys: "
+                "proposed_changes (object), rationale (string), confidence (0.0..1.0)."
+            )
+            user_payload = {
+                "current_config": current_cfg,
+                "bad_cases": [
+                    {
+                        "sample_id": c.get("sample_id"),
+                        "query": c.get("query"),
+                        "failure_category": c.get("failure_category"),
+                        "expected_doc_ids": c.get("expected_doc_ids"),
+                        "retrieved_doc_ids": c.get("retrieved_doc_ids"),
+                    }
+                    for c in bad_cases
+                ],
+                "tool_evidence": [
+                    {
+                        "tool": o.get("tool_name"),
+                        "summary": o.get("result_summary"),
+                    }
+                    for o in tool_outputs[:MAX_TOOL_STEPS]
+                ],
+            }
+            try:
+                llm_out = resolved_clients.structured_chat(
+                    sys_prompt,
+                    json.dumps(user_payload, ensure_ascii=False),
+                )
+                raw_prop = llm_out.get("proposed_changes")
+                if isinstance(raw_prop, dict):
+                    llm_clean = _sanitize_retrieval_changes(raw_prop)
+                    if llm_clean:
+                        proposed = llm_clean
+                        rationale = str(llm_out.get("rationale") or rationale)
+                        conf_val = float(llm_out.get("confidence", confidence))
+                        confidence = round(max(0.0, min(1.0, conf_val)), 2)
+                        reasoning_mode = "llm"
+                    else:
+                        reasoning_mode = "llm_fallback"
+                else:
+                    reasoning_mode = "llm_fallback"
+            except Exception:
+                reasoning_mode = "llm_fallback"
 
         handled_cats = sorted(
             {FailureCategory(c["failure_category"]) for c in bad_cases},
@@ -250,21 +330,13 @@ def build_retrieval_specialist_graph(
             for c in bad_cases[:4]
         ]
 
-        tool_records = [
-            ToolCallRecord(
-                step=int(o["step"]),
-                tool_name=str(o["tool_name"]),
-                arguments=dict(o.get("arguments", {})),
-                result_summary=str(o.get("result_summary", "")),
-                raw_result=dict(o.get("raw_result", {})),
-            )
-            for o in tool_outputs[:MAX_TOOL_STEPS]
-        ]
+        tool_records = tool_records_raw(tool_outputs)
 
         proposal = SpecialistProposal(
             specialist="retrieval_specialist",
             round_num=round_num,
             skipped=False,
+            reasoning_mode=reasoning_mode,
             handled_categories=handled_cats,
             inspected_sample_count=len(bad_cases),
             tool_steps_used=len(tool_records),
@@ -272,8 +344,8 @@ def build_retrieval_specialist_graph(
             proposed_changes=proposed,
             expected_latency_delta_ms=round(expected_latency_delta, 2),
             expected_token_delta=round(expected_token_delta, 2),
-            rationale=" ".join(rationale_parts) or "Maintain current retrieval settings.",
-            confidence=0.86 if tool_records else 0.72,
+            rationale=rationale,
+            confidence=confidence,
             diagnoses=diagnoses,
         )
         return {"proposal": proposal.model_dump(mode="json")}
@@ -294,16 +366,30 @@ def build_retrieval_specialist_graph(
     return graph.compile()
 
 
+def tool_records_raw(tool_outputs: list[dict[str, Any]]) -> list[ToolCallRecord]:
+    return [
+        ToolCallRecord(
+            step=int(o["step"]),
+            tool_name=str(o["tool_name"]),
+            arguments=dict(o.get("arguments", {})),
+            result_summary=str(o.get("result_summary", "")),
+            raw_result=dict(o.get("raw_result", {})),
+        )
+        for o in tool_outputs[:MAX_TOOL_STEPS]
+    ]
+
+
 def run_retrieval_specialist(
     round_num: int,
     current_config: dict[str, Any],
     bad_cases: list[dict[str, Any]],
     pipeline: RAGPipeline | None = None,
     store: DualIndexStore | None = None,
+    clients: ModelClients | None = None,
     max_tool_steps: int = MAX_TOOL_STEPS,
 ) -> SpecialistProposal:
     """Invoke the compiled Retrieval Specialist subgraph with strictly isolated private state."""
-    subgraph = build_retrieval_specialist_graph(pipeline=pipeline, store=store)
+    subgraph = build_retrieval_specialist_graph(pipeline=pipeline, store=store, clients=clients)
     private_input: SpecialistState = {
         "round_num": round_num,
         "specialist_name": "retrieval_specialist",

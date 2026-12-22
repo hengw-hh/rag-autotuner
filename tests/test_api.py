@@ -11,6 +11,7 @@ from src.evaluator.runner import EvaluationRunner
 from src.rag_engine.clients import ModelClients
 from src.rag_engine.indexer import DualIndexStore
 from src.rag_engine.pipeline import RAGPipeline
+from src.targets.registry import TargetRegistry
 
 
 def _build_test_client(tmp_path: Path) -> tuple[TestClient, DualIndexStore, Path]:
@@ -19,8 +20,15 @@ def _build_test_client(tmp_path: Path) -> tuple[TestClient, DualIndexStore, Path
     pipeline = RAGPipeline(index_store=store, clients=clients)
     runner = EvaluationRunner(pipeline=pipeline)
     out_cfg = tmp_path / "tuned.yaml"
+    registry = TargetRegistry(
+        runner=runner,
+        registry_path=tmp_path / "targets.json",
+        output_config_path=out_cfg,
+        auto_discover_saul=False,
+    )
     manager = RunManager(
         runner=runner,
+        registry=registry,
         checkpoint_db=tmp_path / "api_checkpoints.sqlite",
         report_dir=tmp_path / "reports",
         output_config_path=out_cfg,
