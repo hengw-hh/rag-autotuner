@@ -6,6 +6,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+from src.evaluator.statistics import compute_paired_significance, evaluate_generalization
 from src.schemas.config import RAGConfig
 from src.schemas.eval import EvalMetrics, SampleEvalResult
 from src.schemas.report import (
@@ -52,10 +53,14 @@ def build_comparison_report(
 
     best_by_id = {s.sample_id: s for s in best_dev_samples}
     bad_case_pairs: list[BadCaseComparison] = []
+    paired_base_scores: list[float] = []
+    paired_best_scores: list[float] = []
     for base_s in baseline_dev_samples:
         best_s = best_by_id.get(base_s.sample_id)
         if best_s is None:
             continue
+        paired_base_scores.append(base_s.sample_score)
+        paired_best_scores.append(best_s.sample_score)
         if base_s.failure_category is not None or best_s.sample_score != base_s.sample_score:
             bad_case_pairs.append(
                 BadCaseComparison(
@@ -84,6 +89,14 @@ def build_comparison_report(
         baseline_dev_metrics.avg_total_tokens, best_dev_metrics.avg_total_tokens
     )
 
+    dev_significance = compute_paired_significance(paired_base_scores, paired_best_scores)
+    generalization_check = evaluate_generalization(
+        baseline_dev_metrics.composite_score,
+        best_dev_metrics.composite_score,
+        baseline_holdout_metrics.composite_score,
+        best_holdout_metrics.composite_score,
+    )
+
     return ComparisonReport(
         thread_id=thread_id,
         generated_at=datetime.now(UTC).isoformat(),
@@ -103,6 +116,8 @@ def build_comparison_report(
         specialist_traces=specialist_traces,
         arbitration_traces=arbitration_traces,
         usage_summary=dict(usage_summary) if usage_summary else None,
+        dev_significance=dev_significance,
+        generalization_check=generalization_check,
         approval_status=approval_status,  # type: ignore[arg-type]
         stop_reason=stop_reason,
     )
@@ -127,6 +142,7 @@ def render_markdown_report(report: ComparisonReport) -> str:
         ("Composite Score", "composite_score", ".4f"),
         ("Recall@K", "recall_at_k", ".4f"),
         ("MRR", "mrr", ".4f"),
+        ("NDCG@K", "ndcg_at_k", ".4f"),
         ("Faithfulness", "faithfulness", ".4f"),
         ("Abstain Accuracy", "abstain_accuracy", ".4f"),
         ("P95 Latency (ms)", "p95_latency_ms", ".2f"),
@@ -149,6 +165,31 @@ def render_markdown_report(report: ComparisonReport) -> str:
             f"- **Dev Token 变化**: `{report.tokens_delta:+.2f}` (`{report.tokens_delta_pct:+.2f}%`)",  # noqa: E501
             f"- **护栏违约状态**: Dev=`{report.best_dev_metrics.guardrail_violated}`, "
             f"Holdout=`{report.best_holdout_metrics.guardrail_violated}`",
+        ]
+    )
+
+    if report.dev_significance or report.generalization_check:
+        lines.extend(["", "### 统计显著性与泛化校验", ""])
+        if report.dev_significance is not None:
+            sig = report.dev_significance
+            lines.append(
+                f"- **Dev 配对显著性 (Bootstrap 95% CI)**: `{sig.verdict}` | "
+                f"mean_delta=`{sig.mean_delta:+.4f}`, "
+                f"95% CI=`[{sig.ci_low:+.4f}, {sig.ci_high:+.4f}]`, "
+                f"p=`{sig.p_value:.4f}`, "
+                f"W/L/T=`{sig.wins}/{sig.losses}/{sig.ties}` (n={sig.sample_count})"
+            )
+        if report.generalization_check is not None:
+            gen = report.generalization_check
+            lines.append(
+                f"- **Dev vs Holdout 泛化校验**: `{gen.status}` | "
+                f"Dev Delta=`{gen.dev_delta:+.4f}`, "
+                f"Holdout Delta=`{gen.holdout_delta:+.4f}`, "
+                f"Gap=`{gen.generalization_gap:+.4f}` — {gen.summary}"
+            )
+
+    lines.extend(
+        [
             "",
             "## 2. 参数变更明细（Parameter Diff）",
             "",

@@ -40,6 +40,7 @@ The workflow enforces four structural boundaries.
 - Private specialist state. `SpecialistState` passes at most 8 compact `BadCaseSummary` records from one failure domain and excludes parent history and Holdout paths.
 - Partitioned read-only tools. `retrieval_specialist` can call only `inspect_doc_chunks` and `inspect_retrieval_scores`. `grounding_specialist` can call only `inspect_rerank_distribution` and `inspect_answer_grounding`.
 - Bounded loops and budget circuit breaker. Each specialist stops after at most 2 tool steps. The outer loop stops after at most 3 rounds, after 1 consecutive round with composite score gain below `0.005`, or immediately when an optional hard `max_budget_usd` / `max_total_tokens` cap is reached.
+- Evaluation rigor and generalization guard. Every evaluation computes binary-relevance `NDCG@K` alongside Recall@K, MRR, Faithfulness, and Abstain Accuracy. Reports include deterministic paired bootstrap 95% confidence intervals, two-sided sign-flip p-values, and W/L/T counts (`dev_significance`) plus a Dev-vs-Holdout overfitting diagnostic (`generalization_check`) flagging `overfit_warning` whenever Dev gains fail to transfer to blind Holdout.
 - Production resilience. `ModelClients` enforces explicit timeouts (`OPENAI_TIMEOUT_SEC`) and `tenacity` exponential backoff retries (`API_MAX_RETRIES`) on transient 429, 5xx, timeout, and connection errors while failing fast on 400/401/403/404. `EvaluationRunner` executes samples concurrently under `asyncio.Semaphore(EVAL_CONCURRENCY)`. `RunStore` persists run metadata, reports, usage snapshots, and HITL status in SQLite alongside `SqliteSaver` so pending approvals survive server restarts.
 
 ## Quick start
@@ -164,6 +165,7 @@ Place markdown documents in `data/docs/*.md`, place evaluation sets in `data/eva
 | `POST /targets/{target_id}/query` | Compares Baseline vs Tuned retrieval live on one query |
 | `GET /runs` | Lists persisted historical and awaiting-approval runs from SQLite (`?limit=50&target_id=...`) |
 | `POST /runs` | Starts a LangGraph multi-agent run for `target_id` (supports optional `max_budget_usd` and `max_total_tokens`) and returns `thread_id` |
+| `GET /runs/compare` | Compares two persisted runs (`?base=<id>&cand=<id>`) across Dev/Holdout metric deltas (including NDCG@K), tuned parameter diffs, and token/cost usage deltas |
 | `GET /runs/{thread_id}/stream` | Streams replayable Server-Sent Events (`run_started`, `node_progress`, `awaiting_approval`, `run_error`) |
 | `GET /runs/{thread_id}/report` | Returns the report, extras, and full API/token `usage` billing breakdown as JSON (`?format=json`) or Markdown (`?format=markdown`), recovering across restarts |
 | `POST /runs/{thread_id}/approve` | Resumes `interrupt()` from `SqliteSaver` (even after a server restart) and auto-applies (`config_file`, `patch_source`, or `webhook`) or rolls back |
@@ -211,11 +213,11 @@ scripts/run_cli.py       # CLI runner with SqliteSaver, budget caps, and HITL ap
 scripts/verify.sh        # Ruff, Holdout isolation AST scan, secret/privacy scan, and pytest gate
 src/schemas/             # Pydantic v2 config, eval, report, and multi-agent schemas
 src/rag_engine/          # clients.py (tenacity retry/timeout), usage.py (billing & budget cap), indexer.py, pipeline.py
-src/evaluator/           # metrics.py, judge.py (async Semaphore), scorer.py, runner.py (bounded concurrency)
+src/evaluator/           # metrics.py (Recall/MRR/NDCG@K), statistics.py (bootstrap CI & overfit guard), judge.py, scorer.py, runner.py
 src/graph/               # state.py, tools.py, subgraphs/, arbitrator.py, nodes.py, workflow.py
 src/targets/             # Pluggable BuiltIn, SqliteHybrid, HttpRag adapters, registry, external workflow
-src/reporter/            # JSON and Markdown report renderer with multi-agent trace
-src/api/                 # main.py (FastAPI SSE & HITL API) and run_store.py (SQLite run history & recovery)
-web/index.html           # Zero-build single-file multi-target dashboard with history/recovery table
-tests/                   # 50 offline deterministic tests across 10 test modules
+src/reporter/            # JSON and Markdown report renderer with statistical rigor and multi-agent trace
+src/api/                 # main.py (FastAPI SSE, HITL, /runs/compare) and run_store.py (SQLite run history & recovery)
+web/index.html           # Zero-build single-file dashboard with rigor badges, history recovery, and cross-run diff
+tests/                   # 57 offline deterministic tests across 11 test modules
 ```

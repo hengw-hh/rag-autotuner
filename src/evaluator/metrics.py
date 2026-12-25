@@ -27,6 +27,31 @@ def compute_mrr(expected_doc_ids: list[str], retrieved_doc_ids: list[str]) -> fl
     return 0.0
 
 
+def compute_ndcg_at_k(expected_doc_ids: list[str], retrieved_doc_ids: list[str]) -> float:
+    """Binary-relevance Normalized Discounted Cumulative Gain (DCG@K / IDCG@K)."""
+    if not expected_doc_ids:
+        return 1.0 if not retrieved_doc_ids else 0.0
+
+    expected_set = set(expected_doc_ids)
+    seen: set[str] = set()
+    unique_retrieved: list[str] = []
+    for doc_id in retrieved_doc_ids:
+        if doc_id not in seen:
+            seen.add(doc_id)
+            unique_retrieved.append(doc_id)
+
+    dcg = 0.0
+    for rank, doc_id in enumerate(unique_retrieved, start=1):
+        if doc_id in expected_set:
+            dcg += 1.0 / math.log2(rank + 1)
+
+    if dcg == 0.0:
+        return 0.0
+
+    idcg = sum(1.0 / math.log2(rank + 1) for rank in range(1, len(expected_set) + 1))
+    return min(1.0, dcg / idcg) if idcg > 0.0 else 0.0
+
+
 def compute_abstain_accuracy(results: list[SampleEvalResult]) -> float:
     """Balanced abstention accuracy over unanswerable and answerable samples."""
     if not results:
@@ -113,6 +138,7 @@ def aggregate_metrics(results: list[SampleEvalResult]) -> EvalMetrics:
         return EvalMetrics(
             recall_at_k=0.0,
             mrr=0.0,
+            ndcg_at_k=0.0,
             faithfulness=0.0,
             abstain_accuracy=1.0,
             p95_latency_ms=0.0,
@@ -125,9 +151,11 @@ def aggregate_metrics(results: list[SampleEvalResult]) -> EvalMetrics:
     if answerable:
         mean_recall = sum(r.recall_at_k for r in answerable) / len(answerable)
         mean_mrr = sum(r.mrr for r in answerable) / len(answerable)
+        mean_ndcg = sum(r.ndcg_at_k for r in answerable) / len(answerable)
     else:
         mean_recall = sum(r.recall_at_k for r in results) / len(results)
         mean_mrr = sum(r.mrr for r in results) / len(results)
+        mean_ndcg = sum(r.ndcg_at_k for r in results) / len(results)
 
     mean_faithfulness = sum(r.faithfulness for r in results) / len(results)
     abstain_acc = compute_abstain_accuracy(results)
@@ -137,6 +165,7 @@ def aggregate_metrics(results: list[SampleEvalResult]) -> EvalMetrics:
     return EvalMetrics(
         recall_at_k=round(mean_recall, 4),
         mrr=round(mean_mrr, 4),
+        ndcg_at_k=round(mean_ndcg, 4),
         faithfulness=round(mean_faithfulness, 4),
         abstain_accuracy=round(abstain_acc, 4),
         p95_latency_ms=p95_latency,

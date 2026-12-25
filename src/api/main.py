@@ -621,6 +621,99 @@ class RunManager:
             "apply_result": apply_result,
         }
 
+    def compare_runs(self, base_thread_id: str, cand_thread_id: str) -> dict[str, Any]:
+        """Compute cross-run diff across Dev/Holdout metrics, tuned configs, and usage cost."""
+        base_payload = self.get_report(base_thread_id)
+        cand_payload = self.get_report(cand_thread_id)
+
+        base_rep = base_payload["report"]
+        cand_rep = cand_payload["report"]
+
+        metric_keys = (
+            "composite_score",
+            "recall_at_k",
+            "mrr",
+            "ndcg_at_k",
+            "faithfulness",
+            "abstain_accuracy",
+            "p95_latency_ms",
+            "avg_total_tokens",
+        )
+
+        def _metric_deltas(
+            base_m: dict[str, Any], cand_m: dict[str, Any]
+        ) -> dict[str, float]:
+            return {
+                k: round(float(cand_m.get(k, 0.0)) - float(base_m.get(k, 0.0)), 4)
+                for k in metric_keys
+            }
+
+        base_dev = base_rep.get("best_dev_metrics") or {}
+        cand_dev = cand_rep.get("best_dev_metrics") or {}
+        base_hold = base_rep.get("best_holdout_metrics") or {}
+        cand_hold = cand_rep.get("best_holdout_metrics") or {}
+
+        dev_metric_deltas = _metric_deltas(base_dev, cand_dev)
+        holdout_metric_deltas = _metric_deltas(base_hold, cand_hold)
+
+        base_cfg = base_rep.get("best_config") or {}
+        cand_cfg = cand_rep.get("best_config") or {}
+        param_diffs = [
+            {"param": k, "base": base_cfg.get(k), "candidate": cand_cfg.get(k)}
+            for k in sorted(set(base_cfg) | set(cand_cfg))
+            if base_cfg.get(k) != cand_cfg.get(k)
+        ]
+
+        base_usage = base_payload.get("usage") or base_rep.get("usage_summary") or {}
+        cand_usage = cand_payload.get("usage") or cand_rep.get("usage_summary") or {}
+        usage_deltas = {
+            "total_tokens_delta": (
+                int(cand_usage.get("total_tokens", 0)) - int(base_usage.get("total_tokens", 0))
+            ),
+            "estimated_cost_usd_delta": round(
+                float(cand_usage.get("estimated_cost_usd", 0.0))
+                - float(base_usage.get("estimated_cost_usd", 0.0)),
+                6,
+            ),
+            "total_calls_delta": (
+                int(cand_usage.get("total_calls", 0)) - int(base_usage.get("total_calls", 0))
+            ),
+        }
+
+        def _run_meta(payload: dict[str, Any]) -> dict[str, Any]:
+            rep = payload["report"]
+            usage = payload.get("usage") or rep.get("usage_summary") or {}
+            return {
+                "thread_id": payload["thread_id"],
+                "target_id": payload["target_id"],
+                "target_kind": payload["target_kind"],
+                "status": payload["status"],
+                "best_dev_metrics": rep.get("best_dev_metrics") or {},
+                "best_holdout_metrics": rep.get("best_holdout_metrics") or {},
+                "best_config": rep.get("best_config") or {},
+                "dev_significance": rep.get("dev_significance"),
+                "generalization_check": rep.get("generalization_check"),
+                "total_tokens": int(usage.get("total_tokens", 0)),
+                "estimated_cost_usd": float(usage.get("estimated_cost_usd", 0.0)),
+            }
+
+        summary = (
+            f"{base_thread_id} -> {cand_thread_id}: "
+            f"Dev composite {dev_metric_deltas['composite_score']:+.4f}, "
+            f"Holdout composite {holdout_metric_deltas['composite_score']:+.4f}, "
+            f"{len(param_diffs)} param diff(s), "
+            f"tokens {usage_deltas['total_tokens_delta']:+d}."
+        )
+        return {
+            "base": _run_meta(base_payload),
+            "candidate": _run_meta(cand_payload),
+            "dev_metric_deltas": dev_metric_deltas,
+            "holdout_metric_deltas": holdout_metric_deltas,
+            "param_diffs": param_diffs,
+            "usage_deltas": usage_deltas,
+            "summary": summary,
+        }
+
     def run_live_query(self, target_id: str, req: LiveQueryRequest) -> dict[str, Any]:
         try:
             adapter = self.registry.get_adapter(target_id)
@@ -675,10 +768,25 @@ def _render_external_markdown(payload: dict[str, Any]) -> str:
         f"`{rep['best_dev_metrics']['composite_score']:.4f}`",
         f"- Blind Holdout Composite: `{rep['baseline_holdout_metrics']['composite_score']:.4f}` -> "
         f"`{rep['best_holdout_metrics']['composite_score']:.4f}`",
-        "",
-        "## 多 Agent 诊断与仲裁轨迹",
-        "",
     ]
+    sig = rep.get("dev_significance")
+    if isinstance(sig, dict):
+        lines.append(
+            f"- Dev Paired Significance: `{sig.get('verdict')}` | "
+            f"95% CI=`[{float(sig.get('ci_low', 0.0)):+.4f}, "
+            f"{float(sig.get('ci_high', 0.0)):+.4f}]`, "
+            f"p=`{float(sig.get('p_value', 1.0)):.4f}`, "
+            f"W/L/T=`{sig.get('wins', 0)}/{sig.get('losses', 0)}/{sig.get('ties', 0)}`"
+        )
+    gen = rep.get("generalization_check")
+    if isinstance(gen, dict):
+        lines.append(
+            f"- Generalization Check: `{gen.get('status')}` | "
+            f"Dev=`{float(gen.get('dev_delta', 0.0)):+.4f}`, "
+            f"Holdout=`{float(gen.get('holdout_delta', 0.0)):+.4f}`, "
+            f"Gap=`{float(gen.get('generalization_gap', 0.0)):+.4f}`"
+        )
+    lines.extend(["", "## 多 Agent 诊断与仲裁轨迹", ""])
     for trace in rep.get("specialist_traces", []):
         lines.append(
             f"- Round {trace.get('round_num')} **{trace.get('specialist')}**: "
@@ -795,6 +903,13 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
             stream_url=f"/runs/{record.thread_id}/stream",
             report_url=f"/runs/{record.thread_id}/report",
         )
+
+    @app.get("/runs/compare")
+    def compare_runs(
+        base: str = Query(..., min_length=1),
+        cand: str = Query(..., min_length=1),
+    ) -> dict[str, Any]:
+        return get_manager().compare_runs(base, cand)
 
     @app.get("/runs/{thread_id}/stream")
     async def stream_run(thread_id: str) -> StreamingResponse:
