@@ -404,39 +404,44 @@ class RunManager:
                 record.status = (
                     "awaiting_approval" if "human_approval" in snapshot.next else "completed"
                 )
-                record.done_initial = True
 
             self._persist_record(record)
 
-            if record.status == "awaiting_approval":
-                self._append_event(
-                    record,
-                    "awaiting_approval",
-                    {
-                        "thread_id": record.thread_id,
-                        "target_id": record.target_id,
-                        "status": "awaiting_approval",
-                        "stop_reason": values.get("stop_reason", ""),
-                        "best_dev_score": (values.get("best_dev_metrics") or {}).get(
-                            "composite_score"
-                        ),
-                        "best_holdout_score": (values.get("best_holdout_metrics") or {}).get(
-                            "composite_score"
-                        ),
-                        "usage": usage_summary,
-                    },
-                )
+            with record.lock:
+                if record.status == "awaiting_approval":
+                    record.events.append(
+                        {
+                            "event": "awaiting_approval",
+                            "timestamp": datetime.now(UTC).isoformat(),
+                            "thread_id": record.thread_id,
+                            "target_id": record.target_id,
+                            "status": "awaiting_approval",
+                            "stop_reason": values.get("stop_reason", ""),
+                            "best_dev_score": (values.get("best_dev_metrics") or {}).get(
+                                "composite_score"
+                            ),
+                            "best_holdout_score": (values.get("best_holdout_metrics") or {}).get(
+                                "composite_score"
+                            ),
+                            "usage": usage_summary,
+                        }
+                    )
+                record.done_initial = True
         except Exception as exc:  # pragma: no cover - defensive runtime capture
             with record.lock:
                 record.status = "failed"
                 record.error = str(exc)
-                record.done_initial = True
             self._persist_record(record)
-            self._append_event(
-                record,
-                "run_error",
-                {"thread_id": record.thread_id, "error": str(exc)},
-            )
+            with record.lock:
+                record.events.append(
+                    {
+                        "event": "run_error",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                        "thread_id": record.thread_id,
+                        "error": str(exc),
+                    }
+                )
+                record.done_initial = True
 
     def _recover_run_from_store(self, thread_id: str) -> RunRecord | None:
         """Reconstruct a RunRecord after a server restart using RunStore + SqliteSaver."""
@@ -781,14 +786,14 @@ class RunManager:
             with record.lock:
                 pending = record.events[cursor:]
                 cursor += len(pending)
-                done = record.done_initial
+                exhausted = record.done_initial and cursor >= len(record.events)
                 status = record.status
 
             for item in pending:
                 event_name = item.get("event", "message")
                 yield f"event: {event_name}\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
 
-            if done and cursor >= len(record.events):
+            if exhausted:
                 if status in {"awaiting_approval", "approved", "rejected", "completed", "failed"}:
                     break
             await asyncio.sleep(0.05)
