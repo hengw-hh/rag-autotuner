@@ -54,34 +54,50 @@ class RAGPipeline:
         query: str,
         config: RAGConfig,
     ) -> list[RetrievedChunk]:
-        """Run BM25 + Vector weighted fusion recall without rerank filtering."""
+        """Run BM25 + Vector hybrid recall using weighted sum or Reciprocal Rank Fusion (RRF)."""
         pool_k = max(config.recall_top_k * 2, 16)
         bm25_hits = self.index_store.search_bm25(query, config.index_profile, top_k=pool_k)
         vector_hits = self.index_store.search_vector(query, config.index_profile, top_k=pool_k)
 
         merged: dict[str, dict[str, Any]] = {}
-        for rec, score in bm25_hits:
+        for bm25_rank, (rec, score) in enumerate(bm25_hits, start=1):
             merged[rec.chunk_id] = {
                 "record": rec,
                 "bm25": score,
                 "vector": 0.0,
+                "bm25_rank": bm25_rank,
+                "vector_rank": None,
             }
-        for rec, score in vector_hits:
+        for vec_rank, (rec, score) in enumerate(vector_hits, start=1):
             if rec.chunk_id not in merged:
                 merged[rec.chunk_id] = {
                     "record": rec,
                     "bm25": 0.0,
                     "vector": score,
+                    "bm25_rank": None,
+                    "vector_rank": vec_rank,
                 }
             else:
                 merged[rec.chunk_id]["vector"] = score
+                merged[rec.chunk_id]["vector_rank"] = vec_rank
 
+        max_rrf = 1.0 / (config.rrf_k + 1)
         ranked: list[RetrievedChunk] = []
         for entry in merged.values():
             rec: ChunkRecord = entry["record"]
             bm25_s = float(entry["bm25"])
             vec_s = float(entry["vector"])
-            fused = (config.bm25_weight * bm25_s) + (config.vector_weight * vec_s)
+            if config.fusion_strategy == "rrf":
+                bm25_rank = entry["bm25_rank"]
+                vec_rank = entry["vector_rank"]
+                raw_rrf = (
+                    (config.bm25_weight / (config.rrf_k + bm25_rank)) if bm25_rank else 0.0
+                ) + (
+                    (config.vector_weight / (config.rrf_k + vec_rank)) if vec_rank else 0.0
+                )
+                fused = max(0.0, min(1.0, raw_rrf / max_rrf))
+            else:
+                fused = (config.bm25_weight * bm25_s) + (config.vector_weight * vec_s)
             ranked.append(
                 RetrievedChunk(
                     chunk_id=rec.chunk_id,

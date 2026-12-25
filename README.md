@@ -41,6 +41,7 @@ The workflow enforces four structural boundaries.
 - Partitioned read-only tools. `retrieval_specialist` can call only `inspect_doc_chunks` and `inspect_retrieval_scores`. `grounding_specialist` can call only `inspect_rerank_distribution` and `inspect_answer_grounding`.
 - Bounded loops and budget circuit breaker. Each specialist stops after at most 2 tool steps. The outer loop stops after at most 3 rounds, after 1 consecutive round with composite score gain below `0.005`, or immediately when an optional hard `max_budget_usd` / `max_total_tokens` cap is reached.
 - Evaluation rigor and generalization guard. Every evaluation computes binary-relevance `NDCG@K` alongside Recall@K, MRR, Faithfulness, and Abstain Accuracy. Reports include deterministic paired bootstrap 95% confidence intervals, two-sided sign-flip p-values, and W/L/T counts (`dev_significance`) plus a Dev-vs-Holdout overfitting diagnostic (`generalization_check`) flagging `overfit_warning` whenever Dev gains fail to transfer to blind Holdout.
+- Hybrid fusion search space (`weighted` and `rrf`). `RAGConfig` supports both linear weighted score fusion (`fusion_strategy="weighted"`) and scale-invariant Reciprocal Rank Fusion (`fusion_strategy="rrf"`, `rrf_k` in `10..200`, normalized to `[0.0, 1.0]`). `retrieval_specialist` owns `fusion_strategy` and `rrf_k`, and `budget_arbitrator` probes deduplicated RRF candidates alongside weighted configs.
 - Production resilience. `ModelClients` enforces explicit timeouts (`OPENAI_TIMEOUT_SEC`) and `tenacity` exponential backoff retries (`API_MAX_RETRIES`) on transient 429, 5xx, timeout, and connection errors while failing fast on 400/401/403/404. `EvaluationRunner` executes samples concurrently under `asyncio.Semaphore(EVAL_CONCURRENCY)`. `RunStore` persists run metadata, reports, usage snapshots, and HITL status in SQLite alongside `SqliteSaver` so pending approvals survive server restarts.
 - Enterprise security & persistent audit trail. `src/api/security.py` validates external `http_rag` target URLs against SSRF (blocking non-HTTP schemes, cloud metadata endpoints such as `169.254.169.254` and `metadata.google.internal`, link-local/unspecified ranges, and optionally loopback/RFC1918 private ranges when `ALLOW_LOCAL_TARGET_URLS=false`). Mutating API routes (`POST /targets`, `DELETE /targets/{target_id}`, `POST /runs`, `POST /runs/{thread_id}/approve`) support optional `API_AUTH_TOKEN` enforcement via `Authorization: Bearer <token>` or `X-API-Key`. Webhook applies support HMAC-SHA256 signing (`X-AutoTuner-Timestamp` and `X-AutoTuner-Signature: sha256=<hex>`) using per-target `webhook_secret` or `WEBHOOK_SIGNING_SECRET`. All target registrations/deletions and HITL approvals/rejections are recorded in SQLite (`autotuner_audit_logs`) and exposed via `GET /audit-logs`.
 
@@ -77,6 +78,25 @@ MOCK_MODE=true uv run python scripts/run_cli.py --auto-approve --thread-id demo-
 ```bash
 MOCK_MODE=true uv run uvicorn src.api.main:app --reload
 ```
+
+6. Run the reproducible weighted vs RRF benchmark harness (`baseline_weighted`, `tuned_weighted`, `tuned_rrf`) on Dev and blind Holdout:
+
+```bash
+# Offline deterministic benchmark (zero cost)
+uv run python scripts/benchmark_live.py --mock --output-json reports/bench.json --output-md reports/bench.md
+
+# Live benchmark against .env OpenAI-compatible or local Ollama endpoints
+uv run python scripts/benchmark_live.py --live --output-json reports/bench_live.json --output-md reports/bench_live.md
+```
+
+7. Build and run the single-container production Docker image:
+
+```bash
+docker build -t rag-autotuner .
+docker run --rm -p 8000:8000 -e MOCK_MODE=true rag-autotuner
+```
+
+Pass `--env-file .env -e MOCK_MODE=false` to run the container against live OpenAI-compatible or Ollama endpoints.
 
 To enable real OpenAI-compatible or local Ollama models, copy `.env.example` to `.env`, set `MOCK_MODE=false`, and configure `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `LLM_MODEL`, `EMBEDDING_MODEL`, `RERANK_BASE_URL`, `RERANK_API_KEY`, and `RERANK_MODEL`. Optionally configure `API_AUTH_TOKEN`, `ALLOW_LOCAL_TARGET_URLS`, and `WEBHOOK_SIGNING_SECRET` for production API auth, SSRF lockdown, and signed apply webhooks.
 
@@ -204,16 +224,19 @@ Measured on 381 indexed documents and 40 queries (26 Dev and 14 blind Holdout) t
 ## Repository layout
 
 ```text
+.dockerignore            # Excludes .git, .venv, .env, caches, runtime SQLite/Qdrant data, and tests from image builds
 .env.example             # OpenAI-compatible API, timeout/retry, budget cap, and MOCK_MODE template
 .github/workflows/ci.yml # GitHub Actions CI running the 4-stage verify.sh gate
 AGENTS.md                # Engineering redlines and verification rules
+Dockerfile               # Single-container uv + Python 3.12 production image with non-root user and /health check
 configs/baseline.yaml    # Initial baseline configuration for built-in Qdrant engine
 data/docs/               # 24 enterprise API reference and troubleshooting SOP markdown files
 data/eval_sets/          # dev.jsonl (30 queries) and isolated holdout.jsonl (15 queries)
+scripts/benchmark_live.py # Side-by-side baseline_weighted vs tuned_weighted vs tuned_rrf benchmark CLI (--mock / --live)
 scripts/seed_data.py     # Deterministic corpus and dataset generator
 scripts/run_cli.py       # CLI runner with SqliteSaver, budget caps, and HITL approval
 scripts/verify.sh        # Ruff, Holdout isolation AST scan, secret/privacy scan, and pytest gate
-src/schemas/             # Pydantic v2 config, eval, report, and multi-agent schemas
+src/schemas/             # Pydantic v2 config (incl. fusion_strategy & rrf_k), eval, report, and multi-agent schemas
 src/rag_engine/          # clients.py (tenacity retry/timeout), usage.py (billing & budget cap), indexer.py, pipeline.py
 src/evaluator/           # metrics.py (Recall/MRR/NDCG@K), statistics.py (bootstrap CI & overfit guard), judge.py, scorer.py, runner.py
 src/graph/               # state.py, tools.py, subgraphs/, arbitrator.py, nodes.py, workflow.py
@@ -221,5 +244,5 @@ src/targets/             # Pluggable BuiltIn, SqliteHybrid, HttpRag adapters, re
 src/reporter/            # JSON and Markdown report renderer with statistical rigor and multi-agent trace
 src/api/                 # main.py (FastAPI SSE, HITL, /runs/compare, /audit-logs), security.py (SSRF/HMAC/auth), run_store.py (SQLite runs & audit logs)
 web/index.html           # Zero-build single-file dashboard with rigor badges, history recovery, cross-run diff, and audit trail
-tests/                   # 62 offline deterministic tests across 12 test modules
+tests/                   # 66 offline deterministic tests across 13 test modules
 ```

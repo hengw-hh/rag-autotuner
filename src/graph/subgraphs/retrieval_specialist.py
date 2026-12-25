@@ -17,7 +17,15 @@ from src.schemas.multi_agent import SpecialistProposal, SpecialistState, ToolCal
 MAX_SPECIALIST_BAD_CASES = 8
 MAX_TOOL_STEPS = 2
 OWNED_RETRIEVAL_PARAMS = frozenset(
-    {"index_profile", "bm25_weight", "vector_weight", "recall_top_k", "enable_query_rewrite"}
+    {
+        "index_profile",
+        "fusion_strategy",
+        "rrf_k",
+        "bm25_weight",
+        "vector_weight",
+        "recall_top_k",
+        "enable_query_rewrite",
+    }
 )
 
 
@@ -29,6 +37,13 @@ def _sanitize_retrieval_changes(raw_changes: dict[str, Any]) -> dict[str, Any]:
         "chunk_1024",
     ):
         cleaned["index_profile"] = str(raw_changes["index_profile"])
+    if "fusion_strategy" in raw_changes and raw_changes["fusion_strategy"] in (
+        "weighted",
+        "rrf",
+    ):
+        cleaned["fusion_strategy"] = str(raw_changes["fusion_strategy"])
+    if "rrf_k" in raw_changes:
+        cleaned["rrf_k"] = max(10, min(200, int(raw_changes["rrf_k"])))
     if "bm25_weight" in raw_changes:
         bm25 = round(max(0.0, min(1.0, float(raw_changes["bm25_weight"]))), 2)
         cleaned["bm25_weight"] = bm25
@@ -263,6 +278,7 @@ def build_retrieval_specialist_graph(
                 "You are the Retrieval Specialist in a multi-agent RAG auto-tuning system. "
                 "Analyze the TERM_MISS / CHUNK_SPLIT bad cases and diagnostic tool outputs. "
                 "You may ONLY propose changes from: index_profile ('chunk_512'|'chunk_1024'), "
+                "fusion_strategy ('weighted'|'rrf'), rrf_k (10..200), "
                 "bm25_weight (0.0..1.0), vector_weight (1-bm25_weight), recall_top_k (5..30), "
                 "enable_query_rewrite (bool). Return strictly JSON with keys: "
                 "proposed_changes (object), rationale (string), confidence (0.0..1.0)."

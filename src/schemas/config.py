@@ -11,6 +11,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 IndexProfile = Literal["chunk_512", "chunk_1024"]
+FusionStrategy = Literal["weighted", "rrf"]
 
 
 class RAGConfig(BaseModel):
@@ -19,6 +20,8 @@ class RAGConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     index_profile: IndexProfile = "chunk_512"
+    fusion_strategy: FusionStrategy = "weighted"
+    rrf_k: int = Field(default=60, ge=10, le=200)
     bm25_weight: float = Field(default=0.2, ge=0.0, le=1.0)
     vector_weight: float = Field(default=0.8, ge=0.0, le=1.0)
     recall_top_k: int = Field(default=6, ge=5, le=30)
