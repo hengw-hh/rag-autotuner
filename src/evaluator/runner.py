@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import json
+import os
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -19,7 +20,7 @@ from src.evaluator.metrics import (
     compute_sample_score,
 )
 from src.evaluator.scorer import GuardrailThresholds, score_metrics
-from src.rag_engine.pipeline import RAGPipeline
+from src.rag_engine.pipeline import PipelineResult, RAGPipeline
 from src.schemas.config import RAGConfig
 from src.schemas.eval import EvalMetrics, EvalSample, SampleEvalResult
 
@@ -51,10 +52,15 @@ class EvaluationRunner:
         pipeline: RAGPipeline | None = None,
         judge: FaithfulnessJudge | None = None,
         thresholds: GuardrailThresholds = GuardrailThresholds(),
+        max_concurrency: int | None = None,
     ) -> None:
         self.pipeline = pipeline or RAGPipeline()
         self.judge = judge or FaithfulnessJudge(clients=self.pipeline.clients)
         self.thresholds = thresholds
+        resolved_conc = (
+            int(os.getenv("EVAL_CONCURRENCY", "4")) if max_concurrency is None else max_concurrency
+        )
+        self.max_concurrency = max(1, resolved_conc)
 
     async def aevaluate(
         self,
@@ -62,8 +68,14 @@ class EvaluationRunner:
         config: RAGConfig,
         baseline_metrics: EvalMetrics | None = None,
     ) -> EvaluationResult:
-        """Asynchronously run RAG evaluation over all samples."""
-        pipeline_outputs = [self.pipeline.run(sample.query, config) for sample in samples]
+        """Asynchronously run bounded-concurrency RAG evaluation over all samples."""
+        sem = asyncio.Semaphore(self.max_concurrency)
+
+        async def _run_sample(sample: EvalSample) -> PipelineResult:
+            async with sem:
+                return await asyncio.to_thread(self.pipeline.run, sample.query, config)
+
+        pipeline_outputs = list(await asyncio.gather(*(_run_sample(s) for s in samples)))
 
         judge_items = [
             JudgeItem(

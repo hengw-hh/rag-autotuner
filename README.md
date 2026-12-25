@@ -39,7 +39,8 @@ The workflow enforces four structural boundaries.
 - Holdout isolation. Only `eval_holdout` may read Holdout samples. `scripts/verify.sh` scans `src/graph/tools.py`, `src/graph/arbitrator.py`, `src/graph/subgraphs/`, and protected functions in `src/graph/nodes.py` via Python AST on every verification run.
 - Private specialist state. `SpecialistState` passes at most 8 compact `BadCaseSummary` records from one failure domain and excludes parent history and Holdout paths.
 - Partitioned read-only tools. `retrieval_specialist` can call only `inspect_doc_chunks` and `inspect_retrieval_scores`. `grounding_specialist` can call only `inspect_rerank_distribution` and `inspect_answer_grounding`.
-- Bounded loops. Each specialist stops after at most 2 tool steps. The outer loop stops after at most 3 rounds or 1 consecutive round with composite score gain below `0.005`.
+- Bounded loops and budget circuit breaker. Each specialist stops after at most 2 tool steps. The outer loop stops after at most 3 rounds, after 1 consecutive round with composite score gain below `0.005`, or immediately when an optional hard `max_budget_usd` / `max_total_tokens` cap is reached.
+- Production resilience. `ModelClients` enforces explicit timeouts (`OPENAI_TIMEOUT_SEC`) and `tenacity` exponential backoff retries (`API_MAX_RETRIES`) on transient 429, 5xx, timeout, and connection errors while failing fast on 400/401/403/404. `EvaluationRunner` executes samples concurrently under `asyncio.Semaphore(EVAL_CONCURRENCY)`. `RunStore` persists run metadata, reports, usage snapshots, and HITL status in SQLite alongside `SqliteSaver` so pending approvals survive server restarts.
 
 ## Quick start
 
@@ -57,13 +58,13 @@ uv sync
 uv run python scripts/seed_data.py
 ```
 
-3. Run the deterministic verification gate (Ruff lint, Holdout isolation AST scan, and 45 offline pytest cases).
+3. Run the deterministic verification gate (Ruff lint, Holdout isolation AST scan, secret/privacy scan, and offline pytest suite; also enforced automatically by `.github/workflows/ci.yml` on push to `main` and pull requests).
 
 ```bash
 bash scripts/verify.sh
 ```
 
-4. Run one end-to-end CLI tuning cycle and auto-approve `configs/tuned.yaml`.
+4. Run one end-to-end CLI tuning cycle and auto-approve `configs/tuned.yaml` (optionally pass `--max-budget-usd` or `--max-total-tokens` to enforce a hard runtime cap).
 
 ```bash
 MOCK_MODE=true uv run python scripts/run_cli.py --auto-approve --thread-id demo-cli-001
@@ -161,14 +162,15 @@ Place markdown documents in `data/docs/*.md`, place evaluation sets in `data/eva
 | `DELETE /targets/{target_id}` | Removes a custom registered target |
 | `GET /targets/{target_id}/health` | Inspects corpus counts, embedding model, and endpoint reachability |
 | `POST /targets/{target_id}/query` | Compares Baseline vs Tuned retrieval live on one query |
-| `POST /runs` | Starts a LangGraph multi-agent run for `target_id` and returns `thread_id` |
+| `GET /runs` | Lists persisted historical and awaiting-approval runs from SQLite (`?limit=50&target_id=...`) |
+| `POST /runs` | Starts a LangGraph multi-agent run for `target_id` (supports optional `max_budget_usd` and `max_total_tokens`) and returns `thread_id` |
 | `GET /runs/{thread_id}/stream` | Streams replayable Server-Sent Events (`run_started`, `node_progress`, `awaiting_approval`, `run_error`) |
-| `GET /runs/{thread_id}/report` | Returns the report, extras, and full API/token `usage` billing breakdown as JSON (`?format=json`) or Markdown (`?format=markdown`) |
-| `POST /runs/{thread_id}/approve` | Resumes `interrupt()` and auto-applies (`config_file`, `patch_source`, or `webhook`) or rolls back |
+| `GET /runs/{thread_id}/report` | Returns the report, extras, and full API/token `usage` billing breakdown as JSON (`?format=json`) or Markdown (`?format=markdown`), recovering across restarts |
+| `POST /runs/{thread_id}/approve` | Resumes `interrupt()` from `SqliteSaver` (even after a server restart) and auto-applies (`config_file`, `patch_source`, or `webhook`) or rolls back |
 
 ## API and token usage telemetry
 
-`src/rag_engine/usage.py` attaches a thread-safe `UsageTracker` per `thread_id` via `contextvars`. Every review run automatically records call counts, input/output tokens, token share percentages, and reference USD/CNY estimates across `rag_generation`, `faithfulness_judge`, `multi_agent_reasoning`, `query_rewrite`, `embedding`, `rerank`, and `external_http_query`. The breakdown renders directly inside the dashboard card (`本次审查 API 与 Token 消耗账单`) and in Markdown/JSON reports (`reports/{thread_id}.md` and `.json`). In `MOCK_MODE=true` or local Ollama mode, `actual_cost_usd` is reported as `$0.00` alongside reference cloud cost estimates.
+`src/rag_engine/usage.py` attaches a thread-safe `UsageTracker` per `thread_id` via `contextvars`. Every review run automatically records call counts, input/output tokens, token share percentages, and reference USD/CNY estimates across `rag_generation`, `faithfulness_judge`, `multi_agent_reasoning`, `query_rewrite`, `embedding`, `rerank`, and `external_http_query`. Optional `max_budget_usd` and `max_total_tokens` caps (via API request, CLI flags, dashboard inputs, or `.env`) trigger a circuit breaker in `decide_next` to halt further rounds and proceed straight to blind Holdout evaluation and reporting. The breakdown renders directly inside the dashboard card (`本次审查 API 与 Token 消耗账单`) and in Markdown/JSON reports (`reports/{thread_id}.md` and `.json`). In `MOCK_MODE=true` or local Ollama mode, `actual_cost_usd` is reported as `$0.00` alongside reference cloud cost estimates.
 
 ## Measured benchmarks
 
@@ -198,21 +200,22 @@ Measured on 381 indexed documents and 40 queries (26 Dev and 14 blind Holdout) t
 ## Repository layout
 
 ```text
-.env.example             # OpenAI-compatible API and MOCK_MODE environment template
+.env.example             # OpenAI-compatible API, timeout/retry, budget cap, and MOCK_MODE template
+.github/workflows/ci.yml # GitHub Actions CI running the 4-stage verify.sh gate
 AGENTS.md                # Engineering redlines and verification rules
 configs/baseline.yaml    # Initial baseline configuration for built-in Qdrant engine
 data/docs/               # 24 enterprise API reference and troubleshooting SOP markdown files
 data/eval_sets/          # dev.jsonl (30 queries) and isolated holdout.jsonl (15 queries)
 scripts/seed_data.py     # Deterministic corpus and dataset generator
-scripts/run_cli.py       # CLI runner with SqliteSaver and HITL approval
-scripts/verify.sh        # Ruff, Holdout isolation AST scan, and pytest gate
+scripts/run_cli.py       # CLI runner with SqliteSaver, budget caps, and HITL approval
+scripts/verify.sh        # Ruff, Holdout isolation AST scan, secret/privacy scan, and pytest gate
 src/schemas/             # Pydantic v2 config, eval, report, and multi-agent schemas
-src/rag_engine/          # clients.py, usage.py (API/token telemetry), indexer.py (Qdrant + BM25), pipeline.py
-src/evaluator/           # metrics.py, judge.py (async Semaphore), scorer.py, runner.py
+src/rag_engine/          # clients.py (tenacity retry/timeout), usage.py (billing & budget cap), indexer.py, pipeline.py
+src/evaluator/           # metrics.py, judge.py (async Semaphore), scorer.py, runner.py (bounded concurrency)
 src/graph/               # state.py, tools.py, subgraphs/, arbitrator.py, nodes.py, workflow.py
 src/targets/             # Pluggable BuiltIn, SqliteHybrid, HttpRag adapters, registry, external workflow
 src/reporter/            # JSON and Markdown report renderer with multi-agent trace
-src/api/main.py          # Unified FastAPI SSE server, target registry, and HITL auto-apply API
-web/index.html           # Zero-build single-file multi-target dashboard
-tests/                   # 45 offline deterministic tests across 9 test modules
+src/api/                 # main.py (FastAPI SSE & HITL API) and run_store.py (SQLite run history & recovery)
+web/index.html           # Zero-build single-file multi-target dashboard with history/recovery table
+tests/                   # 50 offline deterministic tests across 10 test modules
 ```

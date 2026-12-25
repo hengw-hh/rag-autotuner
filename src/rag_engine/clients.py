@@ -7,14 +7,33 @@ import json
 import math
 import os
 import re
+import threading
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from dotenv import load_dotenv
-from openai import AsyncOpenAI, OpenAI
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+    InternalServerError,
+    OpenAI,
+    RateLimitError,
+)
+from tenacity import (
+    AsyncRetrying,
+    Retrying,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from src.rag_engine.usage import record_usage
+
+T = TypeVar("T")
 
 load_dotenv()
 
@@ -238,6 +257,28 @@ def _mock_rerank_score(query: str, doc_text: str) -> float:
     return round(max(0.05, min(0.99, raw_score)), 4)
 
 
+def is_retryable_api_error(exc: BaseException) -> bool:
+    """Return True only for transient rate-limit, timeout, connection, or 5xx API failures."""
+    if isinstance(
+        exc,
+        (
+            RateLimitError,
+            APITimeoutError,
+            APIConnectionError,
+            InternalServerError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.RemoteProtocolError,
+        ),
+    ):
+        return True
+    if isinstance(exc, APIStatusError):
+        return exc.status_code == 429 or exc.status_code >= 500
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code == 429 or exc.response.status_code >= 500
+    return False
+
+
 @dataclass
 class CompletionOutput:
     """Normalized LLM output with token accounting."""
@@ -250,7 +291,15 @@ class CompletionOutput:
 class ModelClients:
     """Single gateway for all LLM, Embedding, and Rerank calls."""
 
-    def __init__(self, mock_mode: bool | None = None) -> None:
+    def __init__(
+        self,
+        mock_mode: bool | None = None,
+        *,
+        timeout_sec: float | None = None,
+        max_retries: int | None = None,
+        retry_min_wait: float | None = None,
+        retry_max_wait: float | None = None,
+    ) -> None:
         self.mock_mode = is_mock_mode() if mock_mode is None else mock_mode
         self.openai_base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
         self.openai_api_key = os.getenv("OPENAI_API_KEY", "")
@@ -259,25 +308,80 @@ class ModelClients:
         self.rerank_base_url = os.getenv("RERANK_BASE_URL", self.openai_base_url)
         self.rerank_api_key = os.getenv("RERANK_API_KEY", self.openai_api_key)
         self.rerank_model = os.getenv("RERANK_MODEL", "bge-reranker-v2-m3")
+        self.timeout_sec = (
+            float(os.getenv("OPENAI_TIMEOUT_SEC", "30.0"))
+            if timeout_sec is None
+            else float(timeout_sec)
+        )
+        self.max_retries = max(
+            1,
+            int(os.getenv("API_MAX_RETRIES", "3")) if max_retries is None else int(max_retries),
+        )
+        self.retry_min_wait = (
+            float(os.getenv("API_RETRY_MIN_WAIT_SEC", "0.5"))
+            if retry_min_wait is None
+            else float(retry_min_wait)
+        )
+        self.retry_max_wait = (
+            float(os.getenv("API_RETRY_MAX_WAIT_SEC", "4.0"))
+            if retry_max_wait is None
+            else float(retry_max_wait)
+        )
 
+        self._client_lock = threading.Lock()
         self._sync_openai: OpenAI | None = None
         self._async_openai: AsyncOpenAI | None = None
 
+    def _run_with_retry(self, fn: Callable[[], T]) -> T:
+        retrying = Retrying(
+            stop=stop_after_attempt(self.max_retries),
+            wait=wait_exponential(
+                multiplier=self.retry_min_wait,
+                min=self.retry_min_wait,
+                max=self.retry_max_wait,
+            ),
+            retry=retry_if_exception(is_retryable_api_error),
+            reraise=True,
+        )
+        return retrying(fn)
+
+    async def _arun_with_retry(self, coro_factory: Callable[[], Awaitable[T]]) -> T:
+        retrying = AsyncRetrying(
+            stop=stop_after_attempt(self.max_retries),
+            wait=wait_exponential(
+                multiplier=self.retry_min_wait,
+                min=self.retry_min_wait,
+                max=self.retry_max_wait,
+            ),
+            retry=retry_if_exception(is_retryable_api_error),
+            reraise=True,
+        )
+        async for attempt in retrying:
+            with attempt:
+                return await coro_factory()
+        raise RuntimeError("Unreachable retry loop exit")
+
     def _get_sync_openai(self) -> OpenAI:
-        if self._sync_openai is None:
-            self._sync_openai = OpenAI(
-                api_key=self.openai_api_key or "missing-key",
-                base_url=self.openai_base_url,
-            )
-        return self._sync_openai
+        with self._client_lock:
+            if self._sync_openai is None:
+                self._sync_openai = OpenAI(
+                    api_key=self.openai_api_key or "missing-key",
+                    base_url=self.openai_base_url,
+                    timeout=self.timeout_sec,
+                    max_retries=0,
+                )
+            return self._sync_openai
 
     def _get_async_openai(self) -> AsyncOpenAI:
-        if self._async_openai is None:
-            self._async_openai = AsyncOpenAI(
-                api_key=self.openai_api_key or "missing-key",
-                base_url=self.openai_base_url,
-            )
-        return self._async_openai
+        with self._client_lock:
+            if self._async_openai is None:
+                self._async_openai = AsyncOpenAI(
+                    api_key=self.openai_api_key or "missing-key",
+                    base_url=self.openai_base_url,
+                    timeout=self.timeout_sec,
+                    max_retries=0,
+                )
+            return self._async_openai
 
     def _is_local_url(self, url: str) -> bool:
         low = url.lower()
@@ -293,7 +397,9 @@ class ModelClients:
             return [_deterministic_embed(t) for t in texts]
 
         client = self._get_sync_openai()
-        response = client.embeddings.create(model=self.embedding_model, input=texts)
+        response = self._run_with_retry(
+            lambda: client.embeddings.create(model=self.embedding_model, input=texts)
+        )
         usage = getattr(response, "usage", None)
         used_tokens = int(getattr(usage, "prompt_tokens", 0) or est_tokens)
         record_usage(
@@ -327,10 +433,13 @@ class ModelClients:
             "query": query,
             "documents": documents,
         }
-        with httpx.Client(timeout=30.0) as client:
-            resp = client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        def _post_rerank() -> dict[str, Any]:
+            with httpx.Client(timeout=self.timeout_sec) as client:
+                resp = client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                return resp.json()
+
+        data = self._run_with_retry(_post_rerank)
         record_usage(
             "rerank",
             calls=1,
@@ -374,13 +483,15 @@ class ModelClients:
             "Rewrite the enterprise technical query to preserve exact error codes and expand "
             "abbreviations for hybrid BM25 + vector search. Return only the rewritten query."
         )
-        resp = client.chat.completions.create(
-            model=self.llm_model,
-            temperature=0.0,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": query},
-            ],
+        resp = self._run_with_retry(
+            lambda: client.chat.completions.create(
+                model=self.llm_model,
+                temperature=0.0,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": query},
+                ],
+            )
         )
         content = (resp.choices[0].message.content or query).strip()
         usage = resp.usage
@@ -426,13 +537,15 @@ class ModelClients:
             f"'{ABSTAIN_PREFIX}'."
         )
         user_prompt = f"Context:\n{joined_context}\n\nQuestion:\n{query}"
-        resp = client.chat.completions.create(
-            model=self.llm_model,
-            temperature=0.0,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+        resp = self._run_with_retry(
+            lambda: client.chat.completions.create(
+                model=self.llm_model,
+                temperature=0.0,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            )
         )
         content = (resp.choices[0].message.content or "").strip()
         usage = resp.usage
@@ -523,11 +636,13 @@ class ModelClients:
             'Return strictly JSON: {"faithfulness": <float>}.\n\n'
             f"Query: {query}\nContext:\n{context_text}\nAnswer:\n{answer}"
         )
-        resp = await client.chat.completions.create(
-            model=self.llm_model,
-            temperature=0.0,
-            response_format={"type": "json_object"},
-            messages=[{"role": "user", "content": prompt}],
+        resp = await self._arun_with_retry(
+            lambda: client.chat.completions.create(
+                model=self.llm_model,
+                temperature=0.0,
+                response_format={"type": "json_object"},
+                messages=[{"role": "user", "content": prompt}],
+            )
         )
         raw = resp.choices[0].message.content or "{}"
         usage = resp.usage
@@ -597,14 +712,16 @@ class ModelClients:
         if self.mock_mode:
             return {}
         client = self._get_sync_openai()
-        resp = client.chat.completions.create(
-            model=self.llm_model,
-            temperature=0.0,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+        resp = self._run_with_retry(
+            lambda: client.chat.completions.create(
+                model=self.llm_model,
+                temperature=0.0,
+                response_format={"type": "json_object"},
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            )
         )
         raw = (resp.choices[0].message.content or "{}").strip()
         usage = resp.usage

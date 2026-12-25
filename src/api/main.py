@@ -17,6 +17,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
+from src.api.run_store import RunStore
 from src.evaluator.runner import EvaluationRunner
 from src.graph.workflow import (
     DEFAULT_CHECKPOINT_DB,
@@ -47,6 +48,8 @@ class StartRunRequest(BaseModel):
     target_id: str = BUILTIN_TARGET_ID
     thread_id: str | None = None
     max_rounds: int = Field(default=3, ge=1, le=3)
+    max_budget_usd: float | None = Field(default=None, gt=0.0)
+    max_total_tokens: int | None = Field(default=None, ge=1)
     baseline_config: dict[str, Any] | None = None
 
 
@@ -90,6 +93,10 @@ class RunRecord:
     target_kind: str
     workflow: Any
     status: str = "running"
+    stop_reason: str = ""
+    max_rounds: int = 3
+    max_budget_usd: float | None = None
+    max_total_tokens: int | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
     done_initial: bool = False
     error: str | None = None
@@ -97,10 +104,19 @@ class RunRecord:
     apply_result: dict[str, Any] | None = None
     report_data: dict[str, Any] | None = None
     report_extras: dict[str, Any] | None = None
+    best_config: dict[str, Any] | None = None
+    persisted_usage: dict[str, Any] | None = None
     usage_tracker: UsageTracker = field(
         default_factory=lambda: UsageTracker(mock_mode=is_mock_mode())
     )
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def resolve_usage(self) -> dict[str, Any]:
+        """Return live tracker summary, or persisted snapshot when recovered across restarts."""
+        live = self.usage_tracker.summary().model_dump(mode="json")
+        if live.get("total_calls", 0) > 0 or self.persisted_usage is None:
+            return live
+        return dict(self.persisted_usage)
 
 
 class RunManager:
@@ -114,9 +130,11 @@ class RunManager:
         report_dir: Path = Path("reports"),
         output_config_path: Path = Path("configs/tuned.yaml"),
     ) -> None:
+        self.checkpoint_db = checkpoint_db
         self.report_dir = Path(report_dir)
         self.output_config_path = Path(output_config_path)
         self.checkpointer = create_sqlite_checkpointer(checkpoint_db)
+        self.run_store = RunStore(checkpoint_db)
         self.registry = registry or TargetRegistry(
             runner=runner,
             output_config_path=self.output_config_path,
@@ -127,8 +145,43 @@ class RunManager:
         )
         self._external_workflows: dict[str, Any] = {}
         self._runs: dict[str, RunRecord] = {}
-        self._latest_best_by_target: dict[str, dict[str, Any]] = {}
+        self._latest_best_by_target: dict[str, dict[str, Any]] = (
+            self.run_store.get_latest_best_configs()
+        )
         self._global_lock = threading.Lock()
+
+    def close(self) -> None:
+        """Close SQLite connections owned by this manager."""
+        self.run_store.close()
+        conn = getattr(self.checkpointer, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _persist_record(self, record: RunRecord) -> None:
+        with record.lock:
+            usage_snap = record.resolve_usage()
+            record.persisted_usage = usage_snap
+            payload = {
+                "thread_id": record.thread_id,
+                "target_id": record.target_id,
+                "target_kind": record.target_kind,
+                "status": record.status,
+                "stop_reason": record.stop_reason,
+                "max_rounds": record.max_rounds,
+                "max_budget_usd": record.max_budget_usd,
+                "max_total_tokens": record.max_total_tokens,
+                "published_config_path": record.published_config_path,
+                "apply_result": record.apply_result,
+                "usage": usage_snap,
+                "report": record.report_data,
+                "extras": record.report_extras,
+                "best_config": record.best_config,
+                "error": record.error,
+            }
+        self.run_store.upsert_run(**payload)
 
     def _get_workflow_for_target(
         self,
@@ -164,8 +217,13 @@ class RunManager:
         adapter, workflow = self._get_workflow_for_target(req.target_id)
         thread_id = req.thread_id or f"run-{uuid.uuid4().hex[:8]}"
 
+        tracker = UsageTracker(
+            mock_mode=is_mock_mode(),
+            max_budget_usd=req.max_budget_usd,
+            max_total_tokens=req.max_total_tokens,
+        )
         with self._global_lock:
-            if thread_id in self._runs:
+            if thread_id in self._runs or self.run_store.get_run(thread_id) is not None:
                 raise HTTPException(status_code=409, detail=f"Run {thread_id} already exists")
             record = RunRecord(
                 thread_id=thread_id,
@@ -173,8 +231,13 @@ class RunManager:
                 target_kind=adapter.profile.kind,
                 workflow=workflow,
                 status="running",
+                max_rounds=req.max_rounds,
+                max_budget_usd=tracker.max_budget_usd,
+                max_total_tokens=tracker.max_total_tokens,
+                usage_tracker=tracker,
             )
             self._runs[thread_id] = record
+        self._persist_record(record)
 
         if isinstance(adapter, BuiltInQdrantTarget):
             baseline_cfg = (
@@ -331,12 +394,18 @@ class RunManager:
                     rep_data = {**rep_data, "usage_summary": usage_summary}
                 record.report_data = rep_data
                 record.report_extras = values.get("report_extras")
+                record.persisted_usage = usage_summary
+                record.stop_reason = str(values.get("stop_reason", ""))
                 if values.get("best_config"):
-                    self._latest_best_by_target[record.target_id] = dict(values["best_config"])
+                    best_cfg = dict(values["best_config"])
+                    record.best_config = best_cfg
+                    self._latest_best_by_target[record.target_id] = best_cfg
                 record.status = (
                     "awaiting_approval" if "human_approval" in snapshot.next else "completed"
                 )
                 record.done_initial = True
+
+            self._persist_record(record)
 
             if record.status == "awaiting_approval":
                 self._append_event(
@@ -361,15 +430,106 @@ class RunManager:
                 record.status = "failed"
                 record.error = str(exc)
                 record.done_initial = True
+            self._persist_record(record)
             self._append_event(
                 record,
                 "run_error",
                 {"thread_id": record.thread_id, "error": str(exc)},
             )
 
+    def _recover_run_from_store(self, thread_id: str) -> RunRecord | None:
+        """Reconstruct a RunRecord after a server restart using RunStore + SqliteSaver."""
+        row = self.run_store.get_run(thread_id)
+        if row is None:
+            return None
+
+        _, workflow = self._get_workflow_for_target(row["target_id"])
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = workflow.get_state(config)
+        values = snapshot.values if snapshot and getattr(snapshot, "values", None) else {}
+        next_nodes = tuple(snapshot.next) if snapshot and getattr(snapshot, "next", None) else ()
+
+        status = str(row["status"])
+        if "human_approval" in next_nodes:
+            status = "awaiting_approval"
+        elif status == "running":
+            status = "interrupted"
+
+        report_data = row["report"] or values.get("report_data")
+        report_extras = row["extras"] or values.get("report_extras")
+        usage_snap = row["usage"] or (
+            report_data.get("usage_summary") if isinstance(report_data, dict) else None
+        )
+        if isinstance(report_data, dict) and usage_snap and not report_data.get("usage_summary"):
+            report_data = {**report_data, "usage_summary": usage_snap}
+
+        best_cfg = row["best_config"] or values.get("best_config")
+        stop_reason = row["stop_reason"] or str(values.get("stop_reason", ""))
+
+        recovered = RunRecord(
+            thread_id=thread_id,
+            target_id=str(row["target_id"]),
+            target_kind=str(row["target_kind"]),
+            workflow=workflow,
+            status=status,
+            stop_reason=stop_reason,
+            max_rounds=int(row["max_rounds"]),
+            max_budget_usd=row["max_budget_usd"],
+            max_total_tokens=row["max_total_tokens"],
+            done_initial=True,
+            error=row["error"],
+            published_config_path=row["published_config_path"],
+            apply_result=row["apply_result"],
+            report_data=report_data,
+            report_extras=report_extras,
+            best_config=best_cfg,
+            persisted_usage=usage_snap,
+            usage_tracker=UsageTracker(
+                mock_mode=is_mock_mode(),
+                max_budget_usd=row["max_budget_usd"],
+                max_total_tokens=row["max_total_tokens"],
+            ),
+        )
+        event_type = "awaiting_approval" if status == "awaiting_approval" else "run_recovered"
+        self._append_event(
+            recovered,
+            event_type,
+            {
+                "thread_id": thread_id,
+                "target_id": recovered.target_id,
+                "status": status,
+                "stop_reason": stop_reason,
+                "recovered": True,
+                "usage": usage_snap,
+            },
+        )
+
+        with self._global_lock:
+            existing = self._runs.get(thread_id)
+            if existing is not None:
+                return existing
+            self._runs[thread_id] = recovered
+            if isinstance(best_cfg, dict):
+                self._latest_best_by_target[recovered.target_id] = dict(best_cfg)
+
+        if status != row["status"]:
+            self._persist_record(recovered)
+        return recovered
+
+    def list_runs(
+        self,
+        *,
+        limit: int = 50,
+        target_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return persisted run summaries ordered newest first."""
+        return self.run_store.list_runs(limit=limit, target_id=target_id)
+
     def get_run(self, thread_id: str) -> RunRecord:
         with self._global_lock:
             record = self._runs.get(thread_id)
+        if record is None:
+            record = self._recover_run_from_store(thread_id)
         if record is None:
             raise HTTPException(status_code=404, detail=f"Run {thread_id} not found")
         return record
@@ -397,7 +557,12 @@ class RunManager:
             record.status = new_status
             record.published_config_path = final_state.get("published_config_path")
             record.apply_result = final_state.get("apply_result")
-            record.report_data = final_state.get("report_data")
+            rep_data = final_state.get("report_data") or record.report_data
+            usage_snap = record.resolve_usage()
+            if isinstance(rep_data, dict) and not rep_data.get("usage_summary"):
+                rep_data = {**rep_data, "usage_summary": usage_snap}
+            record.report_data = rep_data
+        self._persist_record(record)
 
         self._append_event(
             record,
@@ -419,8 +584,9 @@ class RunManager:
             "approved": req.approved,
             "published_config_path": final_state.get("published_config_path"),
             "apply_result": final_state.get("apply_result"),
-            "report": final_state.get("report_data"),
+            "report": record.report_data,
             "extras": record.report_extras,
+            "usage": record.resolve_usage(),
         }
 
     def get_report(self, thread_id: str) -> dict[str, Any]:
@@ -430,6 +596,7 @@ class RunManager:
             report_data = record.report_data
             extras = record.report_extras
             apply_result = record.apply_result
+            usage_snap = record.resolve_usage()
 
         if report_data is None:
             config = {"configurable": {"thread_id": thread_id}}
@@ -450,7 +617,7 @@ class RunManager:
             "status": status,
             "report": report_data,
             "extras": extras or {},
-            "usage": record.usage_tracker.summary().model_dump(mode="json"),
+            "usage": usage_snap,
             "apply_result": apply_result,
         }
 
@@ -609,6 +776,13 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
             raise HTTPException(status_code=503, detail=f"Live query failed: {exc}") from exc
 
     # --- Unified Auto-Tuning Run & HITL Endpoints ---
+    @app.get("/runs")
+    def list_runs(
+        limit: int = Query(default=50, ge=1, le=200),
+        target_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return {"runs": get_manager().list_runs(limit=limit, target_id=target_id)}
+
     @app.post("/runs", response_model=StartRunResponse)
     def create_run(req: StartRunRequest | None = None) -> StartRunResponse:
         payload = req or StartRunRequest()
