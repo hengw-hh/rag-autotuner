@@ -68,6 +68,7 @@ class SampleEvalResult(BaseModel):
     answer: str = ""
     recall_at_k: float = Field(default=0.0, ge=0.0, le=1.0)
     mrr: float = Field(default=0.0, ge=0.0, le=1.0)
+    ndcg_at_k: float = Field(default=0.0, ge=0.0, le=1.0)
     faithfulness: float = Field(default=0.0, ge=0.0, le=1.0)
     abstained: bool = False
     abstain_correct: bool | None = None
@@ -83,6 +84,7 @@ class EvalMetrics(BaseModel):
 
     recall_at_k: float = Field(ge=0.0, le=1.0)
     mrr: float = Field(ge=0.0, le=1.0)
+    ndcg_at_k: float = Field(default=0.0, ge=0.0, le=1.0)
     faithfulness: float = Field(ge=0.0, le=1.0)
     abstain_accuracy: float = Field(ge=0.0, le=1.0)
     p95_latency_ms: float = Field(ge=0.0)

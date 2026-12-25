@@ -11,6 +11,7 @@ from typing import Annotated, Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send, interrupt
 
+from src.evaluator.statistics import compute_paired_significance, evaluate_generalization
 from src.graph.state import merge_round_experiments
 from src.rag_engine.clients import ModelClients, get_model_clients
 from src.rag_engine.usage import get_active_tracker
@@ -82,6 +83,7 @@ def _to_standard_metrics(m: ExternalEvalMetrics) -> dict[str, Any]:
     return {
         "recall_at_k": m.hit_rate,
         "mrr": m.mrr,
+        "ndcg_at_k": 0.0,
         "faithfulness": m.faithfulness if has_e2e_faith else m.term_coverage,
         "faithfulness_mode": "e2e_judged" if has_e2e_faith else "retrieval_term_coverage",
         "faithfulness_evaluated_count": m.faithfulness_evaluated_count,
@@ -840,6 +842,30 @@ def build_external_target_workflow(
         std_base_hold = _to_standard_metrics(base_hold)
         std_best_hold = _to_standard_metrics(best_hold)
 
+        best_dev_by_id = {t["sample_id"]: t for t in state["best_dev_traces"]}
+        paired_base_scores: list[float] = []
+        paired_best_scores: list[float] = []
+        for bt in state["baseline_dev_traces"]:
+            at = best_dev_by_id.get(bt["sample_id"])
+            if at is None:
+                continue
+            if bt.get("faithfulness") is not None and at.get("faithfulness") is not None:
+                paired_base_scores.append(float(bt["faithfulness"]))
+                paired_best_scores.append(float(at["faithfulness"]))
+            else:
+                paired_base_scores.append(float(bt.get("term_coverage", 0.0)))
+                paired_best_scores.append(float(at.get("term_coverage", 0.0)))
+
+        dev_significance = compute_paired_significance(
+            paired_base_scores, paired_best_scores
+        ).model_dump(mode="json")
+        generalization_check = evaluate_generalization(
+            base_dev.composite_score,
+            best_dev.composite_score,
+            base_hold.composite_score,
+            best_hold.composite_score,
+        ).model_dump(mode="json")
+
         tracker = get_active_tracker()
         usage_dict = tracker.summary().model_dump(mode="json") if tracker is not None else None
         report_data = {
@@ -869,6 +895,8 @@ def build_external_target_workflow(
             "specialist_traces": list(state.get("specialist_traces", [])),
             "arbitration_traces": list(state.get("arbitration_traces", [])),
             "usage_summary": usage_dict,
+            "dev_significance": dev_significance,
+            "generalization_check": generalization_check,
             "approval_status": "pending",
             "stop_reason": str(state.get("stop_reason", "")),
         }

@@ -16,6 +16,7 @@ from src.evaluator.metrics import (
     aggregate_metrics,
     classify_sample_failure,
     compute_mrr,
+    compute_ndcg_at_k,
     compute_recall_at_k,
     compute_sample_score,
 )
@@ -94,6 +95,7 @@ class EvaluationRunner:
         for sample, out, faith in zip(samples, pipeline_outputs, faithfulness_scores, strict=True):
             recall = compute_recall_at_k(sample.expected_doc_ids, out.retrieved_doc_ids)
             mrr = compute_mrr(sample.expected_doc_ids, out.retrieved_doc_ids)
+            ndcg = compute_ndcg_at_k(sample.expected_doc_ids, out.retrieved_doc_ids)
             abstain_correct = (
                 out.abstained if sample.is_unanswerable else (not out.abstained)
             )
@@ -110,6 +112,7 @@ class EvaluationRunner:
                 answer=out.answer,
                 recall_at_k=round(recall, 4),
                 mrr=round(mrr, 4),
+                ndcg_at_k=round(ndcg, 4),
                 faithfulness=round(faith, 4),
                 abstained=out.abstained,
                 abstain_correct=abstain_correct,

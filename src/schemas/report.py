@@ -69,6 +69,33 @@ class RoundSummary(BaseModel):
     best_config: RAGConfig
 
 
+class PairedSignificanceReport(BaseModel):
+    """Paired bootstrap confidence interval and significance verdict on Dev samples."""
+
+    sample_count: int = Field(ge=0)
+    mean_delta: float
+    ci_low: float
+    ci_high: float
+    p_value: float = Field(ge=0.0, le=1.0)
+    wins: int = Field(ge=0)
+    losses: int = Field(ge=0)
+    ties: int = Field(ge=0)
+    significant: bool
+    verdict: Literal["significant_gain", "inconclusive", "regression"]
+    summary: str
+
+
+class GeneralizationCheck(BaseModel):
+    """Dev-vs-Holdout generalization gap and overfitting risk diagnostic."""
+
+    dev_delta: float
+    holdout_delta: float
+    generalization_gap: float
+    overfit_warning: bool
+    status: Literal["healthy", "overfit_warning", "no_gain"]
+    summary: str
+
+
 class ComparisonReport(BaseModel):
     """Complete Markdown/JSON comparison report for human review and audit."""
 
@@ -90,5 +117,7 @@ class ComparisonReport(BaseModel):
     specialist_traces: list[SpecialistTraceEntry] = Field(default_factory=list)
     arbitration_traces: list[ArbitrationTraceEntry] = Field(default_factory=list)
     usage_summary: dict[str, Any] | None = None
+    dev_significance: PairedSignificanceReport | None = None
+    generalization_check: GeneralizationCheck | None = None
     approval_status: Literal["pending", "approved", "rejected"] = "pending"
     stop_reason: str = ""

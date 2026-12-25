@@ -176,6 +176,17 @@
       border-radius: 10px; padding: 12px 14px; font-size: 0.83rem;
     }
 
+    .rigor-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+      background: var(--panel-alt); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; font-size: 0.82rem;
+    }
+    .rigor-item { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .compare-panel {
+      margin-top: 14px; background: var(--panel-alt); border: 1px solid var(--border);
+      border-radius: 10px; padding: 14px;
+    }
+
     .modal-backdrop {
       position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78);
       display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px;
@@ -254,6 +265,13 @@
       <h2>
         <span>历史调优与待审批列表（SQLite 持久化 · 服务重启可恢复审批）</span>
         <div class="controls">
+          <select id="compareBaseSelect" title="选择基线运行 (Base)" style="min-width:140px;padding:5px 8px;font-size:0.8rem;">
+            <option value="">Base Run</option>
+          </select>
+          <select id="compareCandSelect" title="选择对比运行 (Candidate)" style="min-width:140px;padding:5px 8px;font-size:0.8rem;">
+            <option value="">Candidate Run</option>
+          </select>
+          <button id="compareRunsBtn" class="btn-secondary btn-sm">对比两次运行</button>
           <span id="runHistoryCount" class="badge">0 条记录</span>
           <button id="refreshRunsBtn" class="btn-secondary btn-sm">刷新列表</button>
         </div>
@@ -277,6 +295,7 @@
           </tbody>
         </table>
       </div>
+      <div id="runComparePanel" class="compare-panel hidden"></div>
     </section>
 
     <section class="card">
@@ -299,6 +318,7 @@
           <span id="guardrailBadge" class="badge ok">Guardrail: PASS</span>
         </h2>
         <div class="kpi-grid" id="kpiGrid"></div>
+        <div id="rigorBar" class="rigor-bar hidden"></div>
         <table>
           <thead>
             <tr>
@@ -691,9 +711,109 @@
         body.querySelectorAll(".inspect-run-btn").forEach((btn) => {
           btn.addEventListener("click", () => openHistoricalRun(btn.dataset.tid, btn.dataset.target));
         });
+        populateCompareSelectors(runs);
       } catch (_err) {
         // Ignore transient UI refresh errors
       }
+    }
+
+    function populateCompareSelectors(runs) {
+      const baseSel = document.getElementById("compareBaseSelect");
+      const candSel = document.getElementById("compareCandSelect");
+      const prevBase = baseSel.value;
+      const prevCand = candSel.value;
+      const opts = runs.map((r) => `<option value="${esc(r.thread_id)}">${esc(r.thread_id)} (${esc(r.target_id)})</option>`).join("");
+      baseSel.innerHTML = `<option value="">Base Run</option>${opts}`;
+      candSel.innerHTML = `<option value="">Candidate Run</option>${opts}`;
+      const ids = new Set(runs.map((r) => r.thread_id));
+      if (prevBase && ids.has(prevBase)) {
+        baseSel.value = prevBase;
+      } else if (runs.length >= 2) {
+        baseSel.value = runs[1].thread_id;
+      }
+      if (prevCand && ids.has(prevCand)) {
+        candSel.value = prevCand;
+      } else if (runs.length >= 1) {
+        candSel.value = runs[0].thread_id;
+      }
+    }
+
+    async function compareSelectedRuns() {
+      const baseId = document.getElementById("compareBaseSelect").value;
+      const candId = document.getElementById("compareCandSelect").value;
+      const panel = document.getElementById("runComparePanel");
+      if (!baseId || !candId) {
+        panel.classList.remove("hidden");
+        panel.innerHTML = `<div style="color:var(--amber);font-size:0.84rem;">请先选择 Base 和 Candidate 两次运行。</div>`;
+        return;
+      }
+      const res = await fetch(`/runs/compare?base=${encodeURIComponent(baseId)}&cand=${encodeURIComponent(candId)}`);
+      if (!res.ok) {
+        const err = await res.json();
+        panel.classList.remove("hidden");
+        panel.innerHTML = `<div style="color:var(--red);font-size:0.84rem;">对比失败: ${esc(err.detail || res.statusText)}</div>`;
+        return;
+      }
+      const d = await res.json();
+      const fmtDelta = (val, digits = 4, invert = false) => {
+        const num = Number(val || 0);
+        const cls = Math.abs(num) < 1e-9 ? "" : ((invert ? num < 0 : num > 0) ? "pos" : "neg");
+        return `<span class="${cls}">${num >= 0 ? "+" : ""}${num.toFixed(digits)}</span>`;
+      };
+      const metricPairs = [
+        ["Composite", "composite_score", 4, false],
+        ["Recall@K", "recall_at_k", 4, false],
+        ["MRR", "mrr", 4, false],
+        ["NDCG@K", "ndcg_at_k", 4, false],
+        ["Faithfulness", "faithfulness", 4, false],
+        ["Abstain", "abstain_accuracy", 4, false],
+        ["P95 ms", "p95_latency_ms", 2, true],
+      ];
+      const paramPills = (d.param_diffs || []).length
+        ? d.param_diffs.map((p) => `<div class="pill"><strong>${esc(p.param)}</strong>: ${esc(p.base)} → <span class="pos">${esc(p.candidate)}</span></div>`).join("")
+        : `<div class="pill">最优配置无参数差异</div>`;
+      const tokDelta = Number((d.usage_deltas || {}).total_tokens_delta || 0);
+      const costDelta = Number((d.usage_deltas || {}).estimated_cost_usd_delta || 0);
+      panel.classList.remove("hidden");
+      panel.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+          <div>
+            <strong>跨运行对比</strong>
+            <span class="badge info">${esc(d.base.thread_id)}</span> → <span class="badge purple">${esc(d.candidate.thread_id)}</span>
+            <span style="color:var(--muted);font-size:0.8rem;margin-left:6px;">
+              Tokens: ${tokDelta >= 0 ? "+" : ""}${tokDelta.toLocaleString()} · 参考费用: ${costDelta >= 0 ? "+" : ""}$${costDelta.toFixed(5)}
+            </span>
+          </div>
+          <button id="closeComparePanelBtn" class="btn-secondary btn-sm">收起</button>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>指标</th>
+                <th>Dev Delta (Cand - Base)</th>
+                <th>Holdout Delta (Cand - Base)</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${metricPairs.map(([label, key, digits, inv]) => `
+                <tr>
+                  <td>${label}</td>
+                  <td>${fmtDelta(d.dev_metric_deltas[key], digits, inv)}</td>
+                  <td>${fmtDelta(d.holdout_metric_deltas[key], digits, inv)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+        <div style="margin-top:10px;">
+          <div style="font-size:0.8rem;color:var(--muted);font-weight:600;">最优配置参数差异</div>
+          <div class="pill-row">${paramPills}</div>
+        </div>
+      `;
+      document.getElementById("closeComparePanelBtn").addEventListener("click", () => {
+        panel.classList.add("hidden");
+      });
     }
 
     async function openHistoricalRun(threadId, targetId) {
@@ -811,6 +931,39 @@
         </div>
       `;
 
+      const rigorBar = document.getElementById("rigorBar");
+      const sig = report.dev_significance;
+      const gen = report.generalization_check;
+      if (sig || gen) {
+        const parts = [];
+        if (sig) {
+          const sigCls = sig.verdict === "significant_gain" ? "ok" : (sig.verdict === "regression" ? "err" : "warn");
+          const sigLabel = sig.verdict.replace(/_/g, " ").toUpperCase();
+          parts.push(`
+            <div class="rigor-item">
+              <span style="color:var(--muted);font-weight:600;">统计显著性:</span>
+              <span class="badge ${sigCls}">${esc(sigLabel)}</span>
+              <span style="font-family:monospace;">95% CI [${Number(sig.ci_low).toFixed(4)}, ${Number(sig.ci_high).toFixed(4)}] · p=${Number(sig.p_value).toFixed(4)} · W/L/T=${sig.wins}/${sig.losses}/${sig.ties}</span>
+            </div>
+          `);
+        }
+        if (gen) {
+          const genCls = gen.status === "healthy" ? "ok" : (gen.status === "overfit_warning" ? "err" : "warn");
+          const genLabel = gen.status.replace(/_/g, " ").toUpperCase();
+          parts.push(`
+            <div class="rigor-item">
+              <span style="color:var(--muted);font-weight:600;">泛化校验:</span>
+              <span class="badge ${genCls}">${esc(genLabel)}</span>
+              <span style="font-family:monospace;">Dev ${Number(gen.dev_delta) >= 0 ? "+" : ""}${Number(gen.dev_delta).toFixed(4)} vs Holdout ${Number(gen.holdout_delta) >= 0 ? "+" : ""}${Number(gen.holdout_delta).toFixed(4)} (Gap ${Number(gen.generalization_gap) >= 0 ? "+" : ""}${Number(gen.generalization_gap).toFixed(4)})</span>
+            </div>
+          `);
+        }
+        rigorBar.innerHTML = parts.join("");
+        rigorBar.classList.remove("hidden");
+      } else {
+        rigorBar.classList.add("hidden");
+      }
+
       const faithLabel = dt.faithfulness_mode === "e2e_judged"
         ? "Faithfulness (E2E Judged)"
         : "Faithfulness / TermCov";
@@ -818,21 +971,26 @@
         ["Composite Score", "composite_score", 4],
         ["Recall / Hit Rate", "recall_at_k", 4],
         ["MRR", "mrr", 4],
+        ["NDCG@K", "ndcg_at_k", 4],
         [faithLabel, "faithfulness", 4],
         ["Abstain Accuracy", "abstain_accuracy", 4],
         ["P95 Latency (ms)", "p95_latency_ms", 2],
         ["Avg Total Tokens", "avg_total_tokens", 1],
       ];
       document.getElementById("metricsBody").innerHTML = rows.map(([label, k, d]) => {
-        const dv = dt[k] - db[k];
-        const hv = ht[k] - hb[k];
+        const dbv = Number(db[k] ?? 0);
+        const dtv = Number(dt[k] ?? 0);
+        const hbv = Number(hb[k] ?? 0);
+        const htv = Number(ht[k] ?? 0);
+        const dv = dtv - dbv;
+        const hv = htv - hbv;
         return `<tr>
           <td>${label}</td>
-          <td>${db[k].toFixed(d)}</td>
-          <td><strong>${dt[k].toFixed(d)}</strong></td>
+          <td>${dbv.toFixed(d)}</td>
+          <td><strong>${dtv.toFixed(d)}</strong></td>
           <td>${dv >= 0 ? "+" : ""}${dv.toFixed(d)}</td>
-          <td>${hb[k].toFixed(d)}</td>
-          <td><strong>${ht[k].toFixed(d)}</strong></td>
+          <td>${hbv.toFixed(d)}</td>
+          <td><strong>${htv.toFixed(d)}</strong></td>
           <td>${hv >= 0 ? "+" : ""}${hv.toFixed(d)}</td>
         </tr>`;
       }).join("");
@@ -1198,6 +1356,7 @@
     });
     document.getElementById("startBtn").addEventListener("click", startRun);
     document.getElementById("refreshRunsBtn").addEventListener("click", loadRunHistory);
+    document.getElementById("compareRunsBtn").addEventListener("click", compareSelectedRuns);
     document.getElementById("approveBtn").addEventListener("click", () => submitApproval(true));
     document.getElementById("rejectBtn").addEventListener("click", () => submitApproval(false));
     document.getElementById("liveQueryBtn").addEventListener("click", runLiveQuery);
