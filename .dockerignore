@@ -1,0 +1,12 @@
+.git
+.venv
+.env
+.env.*
+reports/
+data/qdrant_storage/
+data/*.sqlite*
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+tests/

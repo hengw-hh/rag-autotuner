@@ -49,8 +49,14 @@ def _sanitize_config_dict(raw: dict[str, Any]) -> RAGConfig:
     profile = data.get("index_profile", "chunk_1024")
     if profile not in ("chunk_512", "chunk_1024"):
         profile = "chunk_1024"
+    fusion_strategy = data.get("fusion_strategy", "weighted")
+    if fusion_strategy not in ("weighted", "rrf"):
+        fusion_strategy = "weighted"
+    rrf_k = max(10, min(200, int(data.get("rrf_k", 60))))
     return RAGConfig(
         index_profile=profile,
+        fusion_strategy=fusion_strategy,
+        rrf_k=rrf_k,
         bm25_weight=bm25,
         vector_weight=vec,
         recall_top_k=recall_k,
@@ -193,6 +199,17 @@ def arbitrate_proposals(
     recall_cfg = _sanitize_config_dict(recall_dict)
 
     # Round-aware exploration fallbacks to guarantee fresh deduplicated candidates in rounds 2 & 3
+    rrf_probe_k = 60 if balanced_cfg.fusion_strategy != "rrf" else (
+        40 if balanced_cfg.rrf_k != 40 else 80
+    )
+    rrf_probe_cfg = _sanitize_config_dict(
+        {
+            **balanced_cfg.normalized_dict(),
+            "fusion_strategy": "rrf",
+            "rrf_k": rrf_probe_k,
+        }
+    )
+
     exploration_pool: list[tuple[str, str, RAGConfig, str]] = [
         (
             f"R{round_num}-A: Balanced Pareto",
@@ -213,7 +230,13 @@ def arbitrate_proposals(
             "Higher BM25 weight and chunk_1024 recall depth to capture rare codes and long SOPs.",
         ),
         (
-            f"R{round_num}-D: Lean Low-Latency",
+            f"R{round_num}-D: RRF Rank-Fusion Probe",
+            "rrf_hybrid_fusion",
+            rrf_probe_cfg,
+            "Uses Reciprocal Rank Fusion (RRF) for scale-invariant BM25 and vector rank blending.",
+        ),
+        (
+            f"R{round_num}-E: Lean Low-Latency",
             "lean_latency",
             _sanitize_config_dict(
                 {
@@ -228,7 +251,7 @@ def arbitrate_proposals(
             "Minimizes P95 latency and token footprint while keeping strict rerank filtering.",
         ),
         (
-            f"R{round_num}-E: Rewrite-Assisted Recall",
+            f"R{round_num}-F: Rewrite-Assisted Recall",
             "rewrite_assisted",
             _sanitize_config_dict(
                 {
@@ -242,7 +265,7 @@ def arbitrate_proposals(
             "Tests query rewrite with tighter recall_top_k to contain latency overhead.",
         ),
         (
-            f"R{round_num}-F: Fine-Threshold Sweep",
+            f"R{round_num}-G: Fine-Threshold Sweep",
             "threshold_sweep",
             _sanitize_config_dict(
                 {
@@ -274,7 +297,8 @@ def arbitrate_proposals(
             "Return strictly JSON with keys: conflicts (list of {conflict_type, description, "
             "resolution_strategy, compromise_params}) and candidates (list of 2-3 objects with "
             "{label, strategy, expected_tradeoff, config}). Every config must have valid "
-            "RAGConfig fields: bm25_weight + vector_weight = 1.0, rerank_top_k <= recall_top_k."
+            "RAGConfig fields: fusion_strategy ('weighted'|'rrf'), rrf_k (10..200), "
+            "bm25_weight + vector_weight = 1.0, rerank_top_k <= recall_top_k."
         )
         user_payload = {
             "round_num": round_num,
