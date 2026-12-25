@@ -300,6 +300,34 @@
 
     <section class="card">
       <h2>
+        <span>审批与操作审计日志（Audit Trail）</span>
+        <div class="controls">
+          <span id="auditLogsCount" class="badge">0 条审计</span>
+          <button id="refreshAuditBtn" class="btn-secondary btn-sm">刷新审计</button>
+        </div>
+      </h2>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>事件</th>
+              <th>操作人</th>
+              <th>目标</th>
+              <th>Thread ID</th>
+              <th>决策 / 模式</th>
+              <th>落盘目标</th>
+            </tr>
+          </thead>
+          <tbody id="auditLogsBody">
+            <tr><td colspan="7" style="text-align:center;color:var(--muted);">加载审计日志中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>
         <span>实时单条查询对比（Baseline vs Tuned，直连当前选中 RAG 目标）</span>
         <span id="liveQueryTiming" class="badge info">Ready</span>
       </h2>
@@ -1270,8 +1298,49 @@
       }
       await loadTargets(true);
       await loadRunHistory();
+      await loadAuditLogs();
       document.getElementById("approveBtn").disabled = false;
       document.getElementById("rejectBtn").disabled = false;
+    }
+
+    async function loadAuditLogs() {
+      try {
+        const res = await fetch("/audit-logs?limit=20");
+        if (!res.ok) return;
+        const data = await res.json();
+        const logs = data.logs || [];
+        document.getElementById("auditLogsCount").textContent = `${logs.length} 条审计`;
+        const body = document.getElementById("auditLogsBody");
+        if (!logs.length) {
+          body.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--muted);">暂无审计记录</td></tr>`;
+          return;
+        }
+        const badgeCls = (evt) => {
+          if (evt === "run_approved") return "ok";
+          if (evt === "run_rejected") return "err";
+          if (evt === "target_registered") return "info";
+          if (evt === "target_deleted") return "warn";
+          return "";
+        };
+        body.innerHTML = logs.map((row) => {
+          const ts = row.created_at ? new Date(row.created_at).toLocaleString() : "-";
+          const decParts = [];
+          if (row.decision) decParts.push(row.decision);
+          if (row.apply_mode) decParts.push(row.apply_mode);
+          const decTxt = decParts.length ? decParts.join(" / ") : "-";
+          return `<tr>
+            <td style="color:var(--muted);font-size:0.78rem;">${esc(ts)}</td>
+            <td><span class="badge ${badgeCls(row.event_type)}">${esc(row.event_type)}</span></td>
+            <td>${esc(row.actor || "-")}</td>
+            <td>${esc(row.target_id || "-")}</td>
+            <td style="font-family:monospace;">${esc(row.thread_id || "-")}</td>
+            <td>${esc(decTxt)}</td>
+            <td style="font-family:monospace;font-size:0.78rem;">${esc(row.destination || "-")}</td>
+          </tr>`;
+        }).join("");
+      } catch (_err) {
+        // Ignore transient UI refresh errors
+      }
     }
 
     async function runLiveQuery() {
@@ -1348,6 +1417,7 @@
       selectedTargetId = target_id;
       document.getElementById("addTargetModal").classList.remove("open");
       await loadTargets(true);
+      await loadAuditLogs();
     }
 
     document.getElementById("targetSelect").addEventListener("change", (e) => {
@@ -1356,6 +1426,7 @@
     });
     document.getElementById("startBtn").addEventListener("click", startRun);
     document.getElementById("refreshRunsBtn").addEventListener("click", loadRunHistory);
+    document.getElementById("refreshAuditBtn").addEventListener("click", loadAuditLogs);
     document.getElementById("compareRunsBtn").addEventListener("click", compareSelectedRuns);
     document.getElementById("approveBtn").addEventListener("click", () => submitApproval(true));
     document.getElementById("rejectBtn").addEventListener("click", () => submitApproval(false));
@@ -1394,6 +1465,7 @@
     renderStages();
     loadTargets();
     loadRunHistory();
+    loadAuditLogs();
   </script>
 </body>
 </html>

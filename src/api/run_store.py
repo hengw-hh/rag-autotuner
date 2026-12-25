@@ -88,6 +88,28 @@ class RunStore:
                 ON autotuner_runs (target_id, created_at DESC)
                 """
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autotuner_audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    thread_id TEXT,
+                    target_id TEXT,
+                    decision TEXT,
+                    apply_mode TEXT,
+                    destination TEXT,
+                    details_json TEXT
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_autotuner_audit_logs_created_at
+                ON autotuner_audit_logs (created_at DESC)
+                """
+            )
             self._conn.commit()
 
     def upsert_run(
@@ -314,6 +336,90 @@ class RunStore:
             if isinstance(cfg, dict):
                 latest[tid] = cfg
         return latest
+
+    def record_audit_event(
+        self,
+        *,
+        event_type: str,
+        actor: str,
+        thread_id: str | None = None,
+        target_id: str | None = None,
+        decision: str | None = None,
+        apply_mode: str | None = None,
+        destination: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> int:
+        """Persist an append-only audit log event and return its row id."""
+        now = _now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO autotuner_audit_logs (
+                    created_at, event_type, actor, thread_id, target_id,
+                    decision, apply_mode, destination, details_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now,
+                    event_type,
+                    actor,
+                    thread_id,
+                    target_id,
+                    decision,
+                    apply_mode,
+                    destination,
+                    _safe_json_dumps(details),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def list_audit_logs(
+        self,
+        *,
+        limit: int = 50,
+        thread_id: str | None = None,
+        target_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return persisted audit log entries ordered newest first."""
+        clamped_limit = max(1, min(200, int(limit)))
+        sql = """
+            SELECT
+                id, created_at, event_type, actor, thread_id, target_id,
+                decision, apply_mode, destination, details_json
+            FROM autotuner_audit_logs
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+        if thread_id:
+            clauses.append("thread_id = ?")
+            params.append(thread_id)
+        if target_id:
+            clauses.append("target_id = ?")
+            params.append(target_id)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+        params.append(clamped_limit)
+
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+
+        return [
+            {
+                "id": int(row["id"]),
+                "created_at": row["created_at"],
+                "event_type": row["event_type"],
+                "actor": row["actor"],
+                "thread_id": row["thread_id"],
+                "target_id": row["target_id"],
+                "decision": row["decision"],
+                "apply_mode": row["apply_mode"],
+                "destination": row["destination"],
+                "details": _safe_json_loads(row["details_json"]),
+            }
+            for row in rows
+        ]
 
     def close(self) -> None:
         with self._lock:

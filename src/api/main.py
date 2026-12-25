@@ -12,12 +12,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from src.api.run_store import RunStore
+from src.api.security import require_api_auth, validate_target_url
 from src.evaluator.runner import EvaluationRunner
 from src.graph.workflow import (
     DEFAULT_CHECKPOINT_DB,
@@ -525,6 +526,20 @@ class RunManager:
         """Return persisted run summaries ordered newest first."""
         return self.run_store.list_runs(limit=limit, target_id=target_id)
 
+    def list_audit_logs(
+        self,
+        *,
+        limit: int = 50,
+        thread_id: str | None = None,
+        target_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return persisted audit log events ordered newest first."""
+        return self.run_store.list_audit_logs(
+            limit=limit,
+            thread_id=thread_id,
+            target_id=target_id,
+        )
+
     def get_run(self, thread_id: str) -> RunRecord:
         with self._global_lock:
             record = self._runs.get(thread_id)
@@ -563,6 +578,28 @@ class RunManager:
                 rep_data = {**rep_data, "usage_summary": usage_snap}
             record.report_data = rep_data
         self._persist_record(record)
+
+        pub_path = final_state.get("published_config_path")
+        apply_res = final_state.get("apply_result")
+        destination = (
+            str(apply_res.get("destination"))
+            if isinstance(apply_res, dict) and apply_res.get("destination")
+            else (str(pub_path) if pub_path else None)
+        )
+        self.run_store.record_audit_event(
+            event_type="run_approved" if req.approved else "run_rejected",
+            actor=req.reviewer,
+            thread_id=thread_id,
+            target_id=record.target_id,
+            decision=new_status,
+            apply_mode=req.apply_mode,
+            destination=destination,
+            details={
+                "comment": req.comment,
+                "published_config_path": pub_path,
+                "apply_result": apply_res,
+            },
+        )
 
         self._append_event(
             record,
@@ -840,9 +877,23 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
     def list_targets() -> dict[str, Any]:
         return {"targets": get_manager().registry.list_with_health()}
 
-    @app.post("/targets")
+    @app.post("/targets", dependencies=[Depends(require_api_auth)])
     def register_target(profile: TargetProfile) -> dict[str, Any]:
         mgr = get_manager()
+        if profile.kind == "http_rag":
+            raw_query_url = profile.settings.get("query_url")
+            if not raw_query_url:
+                raise HTTPException(
+                    status_code=400, detail="http_rag target requires settings.query_url"
+                )
+            try:
+                validate_target_url(str(raw_query_url))
+                if profile.settings.get("apply_url"):
+                    validate_target_url(str(profile.settings["apply_url"]))
+                if profile.settings.get("health_url"):
+                    validate_target_url(str(profile.settings["health_url"]))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
             saved = mgr.registry.register_target(profile)
             target_health = mgr.registry.inspect_target(saved.target_id)
@@ -850,19 +901,32 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"Invalid target config: {exc}") from exc
+        mgr.run_store.record_audit_event(
+            event_type="target_registered",
+            actor="api",
+            target_id=saved.target_id,
+            destination=target_health.publish_destination or None,
+            details={"kind": saved.kind, "name": saved.name},
+        )
         return {
             "profile": saved.model_dump(mode="json"),
             "health": target_health.model_dump(mode="json"),
         }
 
-    @app.delete("/targets/{target_id}")
+    @app.delete("/targets/{target_id}", dependencies=[Depends(require_api_auth)])
     def delete_target(target_id: str) -> dict[str, Any]:
+        mgr = get_manager()
         try:
-            get_manager().registry.delete_target(target_id)
+            mgr.registry.delete_target(target_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        mgr.run_store.record_audit_event(
+            event_type="target_deleted",
+            actor="api",
+            target_id=target_id,
+        )
         return {"deleted": target_id}
 
     @app.get("/targets/{target_id}/health")
@@ -891,7 +955,7 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         return {"runs": get_manager().list_runs(limit=limit, target_id=target_id)}
 
-    @app.post("/runs", response_model=StartRunResponse)
+    @app.post("/runs", response_model=StartRunResponse, dependencies=[Depends(require_api_auth)])
     def create_run(req: StartRunRequest | None = None) -> StartRunResponse:
         payload = req or StartRunRequest()
         record = get_manager().start_run(payload)
@@ -938,9 +1002,23 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
             return PlainTextResponse(_render_external_markdown(payload), media_type="text/markdown")
         return payload
 
-    @app.post("/runs/{thread_id}/approve")
+    @app.post("/runs/{thread_id}/approve", dependencies=[Depends(require_api_auth)])
     def approve_run(thread_id: str, req: ApprovalRequest) -> dict[str, Any]:
         return get_manager().approve_run(thread_id, req)
+
+    @app.get("/audit-logs")
+    def list_audit_logs(
+        limit: int = Query(default=50, ge=1, le=200),
+        thread_id: str | None = Query(default=None),
+        target_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return {
+            "logs": get_manager().list_audit_logs(
+                limit=limit,
+                thread_id=thread_id,
+                target_id=target_id,
+            )
+        }
 
     return app
 
