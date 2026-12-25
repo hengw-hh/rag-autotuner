@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 
 import httpx
 
+from src.api.security import sign_webhook_payload, validate_target_url
 from src.evaluator.judge import FaithfulnessJudge
 from src.rag_engine.clients import (
     ABSTAIN_PREFIX,
@@ -50,9 +52,16 @@ class HttpRagTarget(ExternalTargetAdapter):
     ) -> None:
         super().__init__(profile)
         s = profile.settings
-        self.query_url = str(s["query_url"]).rstrip("/")
-        self.apply_url = str(s["apply_url"]).rstrip("/") if s.get("apply_url") else None
-        self.health_url = str(s["health_url"]).rstrip("/") if s.get("health_url") else None
+        self.query_url = validate_target_url(str(s["query_url"])).rstrip("/")
+        self.apply_url = (
+            validate_target_url(str(s["apply_url"])).rstrip("/") if s.get("apply_url") else None
+        )
+        self.health_url = (
+            validate_target_url(str(s["health_url"])).rstrip("/") if s.get("health_url") else None
+        )
+        self.webhook_secret = (
+            str(s.get("webhook_secret") or os.getenv("WEBHOOK_SIGNING_SECRET", "")).strip() or None
+        )
         self.dataset_path = Path(str(s["dataset_path"]))
         self.publish_config_path = Path(
             str(s.get("publish_config_path", f"configs/targets/{profile.target_id}.tuned.json"))
@@ -76,12 +85,23 @@ class HttpRagTarget(ExternalTargetAdapter):
         return ExternalSearchConfig()
 
     def _request(
-        self, method: str, url: str, json_body: dict[str, Any] | None = None
+        self,
+        method: str,
+        url: str,
+        json_body: dict[str, Any] | None = None,
+        content: bytes | None = None,
+        headers: dict[str, str] | None = None,
     ) -> httpx.Response:
+        req_headers = headers if headers is not None else self.headers
+        kwargs: dict[str, Any] = {"headers": req_headers}
+        if content is not None:
+            kwargs["content"] = content
+        elif json_body is not None:
+            kwargs["json"] = json_body
         if self._client is not None:
-            return self._client.request(method, url, headers=self.headers, json=json_body)
+            return self._client.request(method, url, **kwargs)
         with httpx.Client(timeout=self.timeout_sec) as client:
-            return client.request(method, url, headers=self.headers, json=json_body)
+            return client.request(method, url, **kwargs)
 
     def inspect(self) -> TargetHealth:
         ds_exists = self.dataset_path.exists()
@@ -359,7 +379,13 @@ class HttpRagTarget(ExternalTargetAdapter):
         )
 
         if self.apply_url and apply_mode in {"webhook", "patch_source", "auto"}:
-            resp = self._request("POST", self.apply_url, json_body=payload)
+            raw_bytes = json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+            ).encode("utf-8")
+            req_headers = dict(self.headers)
+            if self.webhook_secret:
+                req_headers.update(sign_webhook_payload(raw_bytes, self.webhook_secret))
+            resp = self._request("POST", self.apply_url, content=raw_bytes, headers=req_headers)
             resp.raise_for_status()
             return TargetApplyResult(
                 target_id=self.profile.target_id,

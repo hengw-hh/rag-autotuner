@@ -42,6 +42,7 @@ The workflow enforces four structural boundaries.
 - Bounded loops and budget circuit breaker. Each specialist stops after at most 2 tool steps. The outer loop stops after at most 3 rounds, after 1 consecutive round with composite score gain below `0.005`, or immediately when an optional hard `max_budget_usd` / `max_total_tokens` cap is reached.
 - Evaluation rigor and generalization guard. Every evaluation computes binary-relevance `NDCG@K` alongside Recall@K, MRR, Faithfulness, and Abstain Accuracy. Reports include deterministic paired bootstrap 95% confidence intervals, two-sided sign-flip p-values, and W/L/T counts (`dev_significance`) plus a Dev-vs-Holdout overfitting diagnostic (`generalization_check`) flagging `overfit_warning` whenever Dev gains fail to transfer to blind Holdout.
 - Production resilience. `ModelClients` enforces explicit timeouts (`OPENAI_TIMEOUT_SEC`) and `tenacity` exponential backoff retries (`API_MAX_RETRIES`) on transient 429, 5xx, timeout, and connection errors while failing fast on 400/401/403/404. `EvaluationRunner` executes samples concurrently under `asyncio.Semaphore(EVAL_CONCURRENCY)`. `RunStore` persists run metadata, reports, usage snapshots, and HITL status in SQLite alongside `SqliteSaver` so pending approvals survive server restarts.
+- Enterprise security & persistent audit trail. `src/api/security.py` validates external `http_rag` target URLs against SSRF (blocking non-HTTP schemes, cloud metadata endpoints such as `169.254.169.254` and `metadata.google.internal`, link-local/unspecified ranges, and optionally loopback/RFC1918 private ranges when `ALLOW_LOCAL_TARGET_URLS=false`). Mutating API routes (`POST /targets`, `DELETE /targets/{target_id}`, `POST /runs`, `POST /runs/{thread_id}/approve`) support optional `API_AUTH_TOKEN` enforcement via `Authorization: Bearer <token>` or `X-API-Key`. Webhook applies support HMAC-SHA256 signing (`X-AutoTuner-Timestamp` and `X-AutoTuner-Signature: sha256=<hex>`) using per-target `webhook_secret` or `WEBHOOK_SIGNING_SECRET`. All target registrations/deletions and HITL approvals/rejections are recorded in SQLite (`autotuner_audit_logs`) and exposed via `GET /audit-logs`.
 
 ## Quick start
 
@@ -77,7 +78,7 @@ MOCK_MODE=true uv run python scripts/run_cli.py --auto-approve --thread-id demo-
 MOCK_MODE=true uv run uvicorn src.api.main:app --reload
 ```
 
-To enable real OpenAI-compatible or local Ollama models, copy `.env.example` to `.env`, set `MOCK_MODE=false`, and configure `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `LLM_MODEL`, `EMBEDDING_MODEL`, `RERANK_BASE_URL`, `RERANK_API_KEY`, and `RERANK_MODEL`.
+To enable real OpenAI-compatible or local Ollama models, copy `.env.example` to `.env`, set `MOCK_MODE=false`, and configure `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `LLM_MODEL`, `EMBEDDING_MODEL`, `RERANK_BASE_URL`, `RERANK_API_KEY`, and `RERANK_MODEL`. Optionally configure `API_AUTH_TOKEN`, `ALLOW_LOCAL_TARGET_URLS`, and `WEBHOOK_SIGNING_SECRET` for production API auth, SSRF lockdown, and signed apply webhooks.
 
 ## Plugging in an external RAG target
 
@@ -124,7 +125,7 @@ Expected response:
 }
 ```
 
-Optionally expose `apply_url` to receive `{target_id, thread_id, reviewer, applied_at, config}` over HTTP POST upon approval. Register the target with `POST /targets`:
+Optionally expose `apply_url` to receive `{target_id, thread_id, reviewer, applied_at, config}` over HTTP POST upon approval. When `webhook_secret` (in target settings) or `WEBHOOK_SIGNING_SECRET` is configured, each webhook POST includes `X-AutoTuner-Timestamp` and `X-AutoTuner-Signature: sha256=<hmac-sha256(f"{ts}.".encode() + raw_body)>` over the exact serialized request body. Register the target with `POST /targets`:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/targets \
@@ -168,7 +169,8 @@ Place markdown documents in `data/docs/*.md`, place evaluation sets in `data/eva
 | `GET /runs/compare` | Compares two persisted runs (`?base=<id>&cand=<id>`) across Dev/Holdout metric deltas (including NDCG@K), tuned parameter diffs, and token/cost usage deltas |
 | `GET /runs/{thread_id}/stream` | Streams replayable Server-Sent Events (`run_started`, `node_progress`, `awaiting_approval`, `run_error`) |
 | `GET /runs/{thread_id}/report` | Returns the report, extras, and full API/token `usage` billing breakdown as JSON (`?format=json`) or Markdown (`?format=markdown`), recovering across restarts |
-| `POST /runs/{thread_id}/approve` | Resumes `interrupt()` from `SqliteSaver` (even after a server restart) and auto-applies (`config_file`, `patch_source`, or `webhook`) or rolls back |
+| `POST /runs/{thread_id}/approve` | Resumes `interrupt()` from `SqliteSaver` (even after a server restart) and auto-applies (`config_file`, `patch_source`, or `webhook`) or rolls back (protected by `API_AUTH_TOKEN` when set) |
+| `GET /audit-logs` | Lists persisted SQLite audit trail events (`target_registered`, `target_deleted`, `run_approved`, `run_rejected`) filtered by optional `limit`, `thread_id`, and `target_id` |
 
 ## API and token usage telemetry
 
@@ -217,7 +219,7 @@ src/evaluator/           # metrics.py (Recall/MRR/NDCG@K), statistics.py (bootst
 src/graph/               # state.py, tools.py, subgraphs/, arbitrator.py, nodes.py, workflow.py
 src/targets/             # Pluggable BuiltIn, SqliteHybrid, HttpRag adapters, registry, external workflow
 src/reporter/            # JSON and Markdown report renderer with statistical rigor and multi-agent trace
-src/api/                 # main.py (FastAPI SSE, HITL, /runs/compare) and run_store.py (SQLite run history & recovery)
-web/index.html           # Zero-build single-file dashboard with rigor badges, history recovery, and cross-run diff
-tests/                   # 57 offline deterministic tests across 11 test modules
+src/api/                 # main.py (FastAPI SSE, HITL, /runs/compare, /audit-logs), security.py (SSRF/HMAC/auth), run_store.py (SQLite runs & audit logs)
+web/index.html           # Zero-build single-file dashboard with rigor badges, history recovery, cross-run diff, and audit trail
+tests/                   # 62 offline deterministic tests across 12 test modules
 ```
