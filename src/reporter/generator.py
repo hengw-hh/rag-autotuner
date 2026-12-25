@@ -239,6 +239,19 @@ def render_markdown_report(report: ComparisonReport) -> str:
                 f"- **参考估算费用**: `${float(u.get('estimated_cost_usd', 0.0)):.4f}` "
                 f"(`¥{float(u.get('estimated_cost_cny', 0.0)):.3f}`) | "
                 f"**实际云端支出**: `${float(u.get('actual_cost_usd', 0.0)):.4f}`",
+            ]
+        )
+        if u.get("budget_exceeded"):
+            lines.append(
+                f"- **预算熔断已触发**: {u.get('budget_exceeded_reason', 'Budget limit reached')}"
+            )
+        elif u.get("max_budget_usd") is not None or u.get("max_total_tokens") is not None:
+            lines.append(
+                f"- **预算上限**: max_budget_usd=`{u.get('max_budget_usd')}`, "
+                f"max_total_tokens=`{u.get('max_total_tokens')}` (未触发熔断)"
+            )
+        lines.extend(
+            [
                 "",
                 "| API 类别 | 调用次数 | Input Tokens | Output Tokens | Total Tokens | 占比 | 参考估算 (USD) |",  # noqa: E501
                 "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",

@@ -253,9 +253,9 @@ class DualIndexStore:
         top_k: int,
     ) -> list[tuple[ChunkRecord, float]]:
         """Run Qdrant dense vector search over the specified chunk profile."""
+        q_vec = self.clients.embed_query(query)
         with self._lock:
             collection_name = f"rag_{profile}"
-            q_vec = self.clients.embed_query(query)
             response = self._qdrant.query_points(
                 collection_name=collection_name,
                 query=q_vec,

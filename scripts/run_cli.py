@@ -35,6 +35,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--report-dir", default="reports")
     parser.add_argument("--checkpoint-db", default="data/checkpoints.sqlite")
     parser.add_argument("--max-rounds", type=int, default=3)
+    parser.add_argument("--max-budget-usd", type=float, default=None)
+    parser.add_argument("--max-total-tokens", type=int, default=None)
     parser.add_argument("--auto-approve", action="store_true")
     parser.add_argument("--reject", action="store_true")
     return parser.parse_args()
@@ -58,7 +60,11 @@ def main() -> int:
     config = {"configurable": {"thread_id": args.thread_id}}
 
     print(f"[RAG AutoTuner] Starting run thread_id={args.thread_id} (max_rounds={args.max_rounds})")
-    tracker = UsageTracker(mock_mode=is_mock_mode())
+    tracker = UsageTracker(
+        mock_mode=is_mock_mode(),
+        max_budget_usd=args.max_budget_usd,
+        max_total_tokens=args.max_total_tokens,
+    )
     with usage_scope(tracker):
         workflow.invoke(initial_state, config=config)
 

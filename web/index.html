@@ -34,7 +34,7 @@
     h1 { margin: 0; font-size: 1.45rem; }
     .subtitle { color: var(--muted); font-size: 0.88rem; margin-top: 4px; }
     .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    select, input[type="text"], textarea {
+    select, input[type="text"], input[type="number"], textarea {
       background: var(--panel); color: var(--text); border: 1px solid var(--border);
       border-radius: 8px; padding: 8px 12px; font-size: 0.88rem;
     }
@@ -206,6 +206,8 @@
           <option value="2">2 Rounds</option>
           <option value="3" selected>3 Rounds</option>
         </select>
+        <input id="maxBudgetUsd" type="number" step="0.01" min="0.01" placeholder="预算上限 $" title="可选：单次运行参考成本硬上限（USD），触发后提前收敛至盲测与报告" style="width:112px;" />
+        <input id="maxTotalTokens" type="number" step="1000" min="1000" placeholder="Token 上限" title="可选：单次运行总 Token 硬上限，触发后提前收敛至盲测与报告" style="width:124px;" />
         <button id="startBtn" class="btn-primary">启动自动调优</button>
         <span id="statusBadge" class="badge">IDLE</span>
       </div>
@@ -245,6 +247,35 @@
       <div class="pipeline" id="pipelineStages"></div>
       <div class="log-box" id="eventLog">
         <div class="log-line" style="color:var(--muted);">选择顶部任意 RAG 目标后点击「启动自动调优」开始实时闭环调优...</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>
+        <span>历史调优与待审批列表（SQLite 持久化 · 服务重启可恢复审批）</span>
+        <div class="controls">
+          <span id="runHistoryCount" class="badge">0 条记录</span>
+          <button id="refreshRunsBtn" class="btn-secondary btn-sm">刷新列表</button>
+        </div>
+      </h2>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Thread ID</th>
+              <th>目标</th>
+              <th>状态</th>
+              <th>Dev Composite</th>
+              <th>Holdout Composite</th>
+              <th>Tokens / 参考估算</th>
+              <th>更新时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="runHistoryBody">
+            <tr><td colspan="8" style="text-align:center;color:var(--muted);">加载历史记录中...</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
@@ -291,7 +322,10 @@
       <section id="usageCard" class="card hidden">
         <h2>
           <span>本次审查 API 与 Token 消耗账单</span>
-          <span id="usageModeBadge" class="badge info">-</span>
+          <div class="controls">
+            <span id="usageBudgetBadge" class="badge hidden"></span>
+            <span id="usageModeBadge" class="badge info">-</span>
+          </div>
         </h2>
         <div id="usageNote" style="color:var(--muted);font-size:0.82rem;margin-bottom:12px;"></div>
         <div class="kpi-grid" id="usageKpiGrid"></div>
@@ -555,10 +589,16 @@
       if (activeEventSource) { activeEventSource.close(); activeEventSource = null; }
 
       const maxRounds = parseInt(document.getElementById("maxRounds").value, 10);
+      const budgetRaw = document.getElementById("maxBudgetUsd").value.trim();
+      const tokensRaw = document.getElementById("maxTotalTokens").value.trim();
+      const reqBody = { target_id: selectedTargetId, max_rounds: maxRounds };
+      if (budgetRaw !== "" && Number(budgetRaw) > 0) reqBody.max_budget_usd = Number(budgetRaw);
+      if (tokensRaw !== "" && parseInt(tokensRaw, 10) >= 1) reqBody.max_total_tokens = parseInt(tokensRaw, 10);
+
       const res = await fetch("/runs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ target_id: selectedTargetId, max_rounds: maxRounds }),
+        body: JSON.stringify(reqBody),
       });
       if (!res.ok) {
         const err = await res.json();
@@ -570,6 +610,7 @@
       const data = await res.json();
       currentThreadId = data.thread_id;
       document.getElementById("threadLabel").textContent = `thread_id: ${currentThreadId} (${data.target_id})`;
+      loadRunHistory();
 
       const es = new EventSource(data.stream_url);
       activeEventSource = es;
@@ -590,6 +631,7 @@
         appendLog("human_approval", `Paused at interrupt(). ${d.stop_reason || ""}`);
         es.close();
         await loadReport(currentThreadId);
+        await loadRunHistory();
         const sel = getSelectedTarget();
         const modeSel = document.getElementById("applyModeSelect");
         if (sel && sel.health.supports_source_patch) {
@@ -605,8 +647,103 @@
         setStatus("failed");
         appendLog("error", d.error || "Unknown error");
         es.close();
+        loadRunHistory();
         startBtn.disabled = false;
       });
+    }
+
+    async function loadRunHistory() {
+      try {
+        const res = await fetch("/runs?limit=25");
+        if (!res.ok) return;
+        const data = await res.json();
+        const runs = data.runs || [];
+        document.getElementById("runHistoryCount").textContent = `${runs.length} 条记录`;
+        const body = document.getElementById("runHistoryBody");
+        if (!runs.length) {
+          body.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--muted);">暂无历史调优记录</td></tr>`;
+          return;
+        }
+        body.innerHTML = runs.map((r) => {
+          const devTxt = r.best_dev_score !== null && r.best_dev_score !== undefined
+            ? `${Number(r.baseline_dev_score || 0).toFixed(4)} → <strong class="pos">${Number(r.best_dev_score).toFixed(4)}</strong>`
+            : "-";
+          const holdTxt = r.best_holdout_score !== null && r.best_holdout_score !== undefined
+            ? `${Number(r.baseline_holdout_score || 0).toFixed(4)} → <strong class="pos">${Number(r.best_holdout_score).toFixed(4)}</strong>`
+            : "-";
+          const tokTxt = r.total_tokens > 0
+            ? `${Number(r.total_tokens).toLocaleString()} / $${Number(r.estimated_cost_usd || 0).toFixed(4)}${r.budget_exceeded ? ' <span class="badge warn">CAP</span>' : ""}`
+            : "-";
+          const updated = r.updated_at ? new Date(r.updated_at).toLocaleString() : "-";
+          const btnLabel = r.status === "awaiting_approval" ? "恢复审批" : "查看报告";
+          const btnClass = r.status === "awaiting_approval" ? "btn-approve btn-sm" : "btn-secondary btn-sm";
+          return `<tr>
+            <td style="font-family:monospace;">${esc(r.thread_id)}</td>
+            <td>${esc(r.target_id)}</td>
+            <td><span class="badge ${esc(r.status)}">${esc(r.status.toUpperCase())}</span></td>
+            <td>${devTxt}</td>
+            <td>${holdTxt}</td>
+            <td>${tokTxt}</td>
+            <td style="color:var(--muted);font-size:0.78rem;">${esc(updated)}</td>
+            <td><button class="${btnClass} inspect-run-btn" data-tid="${esc(r.thread_id)}" data-target="${esc(r.target_id)}">${btnLabel}</button></td>
+          </tr>`;
+        }).join("");
+        body.querySelectorAll(".inspect-run-btn").forEach((btn) => {
+          btn.addEventListener("click", () => openHistoricalRun(btn.dataset.tid, btn.dataset.target));
+        });
+      } catch (_err) {
+        // Ignore transient UI refresh errors
+      }
+    }
+
+    async function openHistoricalRun(threadId, targetId) {
+      if (targetId && targetsCache.some((x) => x.profile.target_id === targetId)) {
+        selectedTargetId = targetId;
+        document.getElementById("targetSelect").value = targetId;
+        renderSelectedTargetHealth();
+      }
+      currentThreadId = threadId;
+      document.getElementById("threadLabel").textContent = `thread_id: ${threadId} (${targetId || "-"})`;
+      const res = await fetch(`/runs/${threadId}/report`);
+      if (!res.ok) {
+        const err = await res.json();
+        appendLog("history", err.detail || `Run ${threadId} report not ready`);
+        return;
+      }
+      currentReportPayload = await res.json();
+      renderReport(currentReportPayload);
+      document.getElementById("reportSection").classList.remove("hidden");
+      setStatus(currentReportPayload.status);
+
+      const stageMap = {};
+      for (const s of STAGES) {
+        if (s.id === "publish_config") {
+          if (currentReportPayload.status === "approved" || currentReportPayload.status === "rejected") {
+            stageMap[s.id] = "done";
+          }
+        } else if (s.id === "human_approval") {
+          stageMap[s.id] = currentReportPayload.status === "awaiting_approval" ? "waiting" : "done";
+        } else {
+          stageMap[s.id] = "done";
+        }
+      }
+      renderStages(stageMap);
+
+      const banner = document.getElementById("approvalBanner");
+      if (currentReportPayload.status === "awaiting_approval") {
+        const sel = getSelectedTarget();
+        const modeSel = document.getElementById("applyModeSelect");
+        if (sel && sel.health.supports_source_patch) {
+          modeSel.classList.remove("hidden");
+        } else {
+          modeSel.classList.add("hidden");
+        }
+        banner.classList.add("visible");
+        appendLog("history", `Recovered awaiting_approval run ${threadId} from SQLite checkpoint.`);
+      } else {
+        banner.classList.remove("visible");
+        appendLog("history", `Loaded persisted report for ${threadId} (${currentReportPayload.status}).`);
+      }
     }
 
     async function loadReport(threadId) {
@@ -714,7 +851,27 @@
           ? (usage.mock_mode ? "MOCK 离线 · 实际 $0.00" : "本机本地 · 实际 $0.00")
           : `真实 API · $${Number(usage.actual_cost_usd).toFixed(4)}`;
         modeBadge.className = `badge ${usage.actual_cost_usd === 0 ? "ok" : "warn"}`;
-        document.getElementById("usageNote").textContent = usage.pricing_note || "";
+
+        const budgetBadge = document.getElementById("usageBudgetBadge");
+        if (usage.budget_exceeded) {
+          budgetBadge.classList.remove("hidden");
+          budgetBadge.className = "badge err";
+          budgetBadge.textContent = "预算熔断已触发";
+        } else if (usage.max_budget_usd || usage.max_total_tokens) {
+          budgetBadge.classList.remove("hidden");
+          budgetBadge.className = "badge info";
+          const parts = [];
+          if (usage.max_budget_usd) parts.push(`$${usage.max_budget_usd}`);
+          if (usage.max_total_tokens) parts.push(`${Number(usage.max_total_tokens).toLocaleString()} tok`);
+          budgetBadge.textContent = `预算上限: ${parts.join(" / ")}`;
+        } else {
+          budgetBadge.classList.add("hidden");
+        }
+
+        const budgetNote = usage.budget_exceeded && usage.budget_exceeded_reason
+          ? ` [预算熔断: ${usage.budget_exceeded_reason}]`
+          : "";
+        document.getElementById("usageNote").textContent = (usage.pricing_note || "") + budgetNote;
         document.getElementById("usageKpiGrid").innerHTML = `
           <div class="kpi">
             <div class="label">总 API 调用次数</div>
@@ -944,10 +1101,17 @@
         : (approved ? `Published ${data.published_config_path}` : "Rejected — rolled back to baseline");
       appendLog("publish_config", `${approved ? "APPROVED" : "REJECTED"} by ${reviewer}: ${summary}`);
       if (data.report) {
-        currentReportPayload = { ...currentReportPayload, status: data.status, report: data.report, apply_result: data.apply_result };
+        currentReportPayload = {
+          ...currentReportPayload,
+          status: data.status,
+          report: data.report,
+          usage: data.usage || currentReportPayload.usage,
+          apply_result: data.apply_result,
+        };
         renderReport(currentReportPayload);
       }
       await loadTargets(true);
+      await loadRunHistory();
       document.getElementById("approveBtn").disabled = false;
       document.getElementById("rejectBtn").disabled = false;
     }
@@ -1033,6 +1197,7 @@
       renderSelectedTargetHealth();
     });
     document.getElementById("startBtn").addEventListener("click", startRun);
+    document.getElementById("refreshRunsBtn").addEventListener("click", loadRunHistory);
     document.getElementById("approveBtn").addEventListener("click", () => submitApproval(true));
     document.getElementById("rejectBtn").addEventListener("click", () => submitApproval(false));
     document.getElementById("liveQueryBtn").addEventListener("click", runLiveQuery);
@@ -1069,6 +1234,7 @@
 
     renderStages();
     loadTargets();
+    loadRunHistory();
   </script>
 </body>
 </html>

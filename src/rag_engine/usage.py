@@ -63,13 +63,38 @@ class RunUsageSummary(BaseModel):
     estimated_cost_usd: float = Field(ge=0.0)
     estimated_cost_cny: float = Field(ge=0.0)
     actual_cost_usd: float = Field(ge=0.0)
+    max_budget_usd: float | None = Field(default=None, gt=0.0)
+    max_total_tokens: int | None = Field(default=None, ge=1)
+    budget_exceeded: bool = False
+    budget_exceeded_reason: str = ""
     breakdown: list[CategoryUsage] = Field(default_factory=list)
+
+
+def _optional_float_env(name: str) -> float | None:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    val = float(raw)
+    return val if val > 0.0 else None
+
+
+def _optional_int_env(name: str) -> int | None:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    val = int(raw)
+    return val if val >= 1 else None
 
 
 class UsageTracker:
     """Thread-safe accumulator tracking every API call and token inside a run scope."""
 
-    def __init__(self, mock_mode: bool = True) -> None:
+    def __init__(
+        self,
+        mock_mode: bool = True,
+        max_budget_usd: float | None = None,
+        max_total_tokens: int | None = None,
+    ) -> None:
         self.mock_mode = mock_mode
         self._lock = threading.Lock()
         self._stats: dict[str, dict[str, int]] = {}
@@ -81,6 +106,16 @@ class UsageTracker:
         self.embed_per_1m = float(os.getenv("EMBED_PRICE_PER_1M", "0.02"))
         self.rerank_per_1k = float(os.getenv("RERANK_PRICE_PER_1K_CALLS", "1.0"))
         self.usd_to_cny = float(os.getenv("USD_TO_CNY_RATE", "7.25"))
+        self.max_budget_usd = (
+            _optional_float_env("MAX_BUDGET_USD")
+            if max_budget_usd is None
+            else float(max_budget_usd)
+        )
+        self.max_total_tokens = (
+            _optional_int_env("MAX_TOTAL_TOKENS")
+            if max_total_tokens is None
+            else int(max_total_tokens)
+        )
 
     def record(
         self,
@@ -120,6 +155,33 @@ class UsageTracker:
         return (prompt_tokens / 1_000_000.0) * self.llm_in_per_1m + (
             completion_tokens / 1_000_000.0
         ) * self.llm_out_per_1m
+
+    def _evaluate_budget(self, est_usd: float, total_tokens: int) -> tuple[bool, str]:
+        reasons: list[str] = []
+        if self.max_total_tokens is not None and total_tokens >= self.max_total_tokens:
+            reasons.append(
+                f"total tokens {total_tokens:,} >= max_total_tokens {self.max_total_tokens:,}"
+            )
+        if self.max_budget_usd is not None and est_usd >= self.max_budget_usd:
+            reasons.append(
+                f"estimated cost ${est_usd:.4f} >= max_budget_usd ${self.max_budget_usd:.4f}"
+            )
+        if reasons:
+            return True, "; ".join(reasons)
+        return False, ""
+
+    def check_budget(self) -> tuple[bool, str]:
+        """Return (exceeded, reason) when configured hard token or USD caps are reached."""
+        if self.max_budget_usd is None and self.max_total_tokens is None:
+            return False, ""
+        with self._lock:
+            snapshot = {k: dict(v) for k, v in self._stats.items()}
+        total_tokens = sum(v["prompt_tokens"] + v["completion_tokens"] for v in snapshot.values())
+        est_usd = sum(
+            self._category_cost_usd(cat, v["calls"], v["prompt_tokens"], v["completion_tokens"])
+            for cat, v in snapshot.items()
+        )
+        return self._evaluate_budget(est_usd, total_tokens)
 
     def summary(self) -> RunUsageSummary:
         with self._lock:
@@ -176,6 +238,8 @@ class UsageTracker:
                 f"${self.llm_out_per_1m}/1M out；Embedding ${self.embed_per_1m}/1M。"
             )
 
+        budget_exceeded, budget_reason = self._evaluate_budget(est_usd, total_tokens)
+
         return RunUsageSummary(
             mock_mode=self.mock_mode,
             local_only=local_only,
@@ -187,6 +251,10 @@ class UsageTracker:
             estimated_cost_usd=round(est_usd, 6),
             estimated_cost_cny=round(est_usd * self.usd_to_cny, 4),
             actual_cost_usd=actual_usd,
+            max_budget_usd=self.max_budget_usd,
+            max_total_tokens=self.max_total_tokens,
+            budget_exceeded=budget_exceeded,
+            budget_exceeded_reason=budget_reason,
             breakdown=breakdown,
         )
 

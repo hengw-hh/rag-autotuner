@@ -639,9 +639,18 @@ def build_external_target_workflow(
                 best_metrics = winner["metrics"]
                 best_traces = winner["traces"]
 
+        tracker = get_active_tracker()
+        budget_exceeded, budget_reason = (
+            tracker.check_budget() if tracker is not None else (False, "")
+        )
+
         streak = 0 if improved else int(state.get("no_improve_streak", 0)) + 1
         stop_reason = ""
-        if round_num >= max_rounds:
+        if budget_exceeded:
+            stop_reason = (
+                f"Budget circuit breaker triggered at round {round_num}: {budget_reason}."
+            )
+        elif round_num >= max_rounds:
             stop_reason = f"Reached max_rounds limit ({max_rounds})."
         elif streak >= 1:
             stop_reason = f"Early stopped at round {round_num}: delta < {min_delta:.3f}."

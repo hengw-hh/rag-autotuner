@@ -307,8 +307,17 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
 
         remaining_failures = sum(1 for s in best_samples if s.get("failure_category") is not None)
 
+        tracker = get_active_tracker()
+        budget_exceeded, budget_reason = (
+            tracker.check_budget() if tracker is not None else (False, "")
+        )
+
         stop_reason = ""
-        if round_num >= max_rounds:
+        if budget_exceeded:
+            stop_reason = (
+                f"Budget circuit breaker triggered at round {round_num}: {budget_reason}."
+            )
+        elif round_num >= max_rounds:
             stop_reason = f"Reached max_rounds limit ({max_rounds})."
         elif no_improve_streak >= 1:
             stop_reason = (
