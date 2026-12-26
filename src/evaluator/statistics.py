@@ -139,15 +139,15 @@ def evaluate_generalization(
     holdout_delta = round(float(best_holdout_score) - float(baseline_holdout_score), 4)
     generalization_gap = round(dev_delta - holdout_delta, 4)
 
-    overfit_warning = (dev_delta >= 0.02) and (
-        holdout_delta <= 0.0 or generalization_gap >= 0.08
+    overfit_warning = (holdout_delta <= -0.02) or (
+        (dev_delta >= 0.02) and (holdout_delta <= 0.0 or generalization_gap >= 0.08)
     )
 
     status: Literal["healthy", "overfit_warning", "no_gain"]
     if overfit_warning:
         status = "overfit_warning"
         summary = (
-            f"Overfit warning: Dev gained {dev_delta:+.4f} but blind Holdout moved "
+            f"Overfit warning: Dev moved {dev_delta:+.4f} but blind Holdout moved "
             f"{holdout_delta:+.4f} (gap {generalization_gap:+.4f})."
         )
     elif dev_delta < 0.005:

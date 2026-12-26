@@ -165,6 +165,17 @@ def test_evaluate_generalization_statuses() -> None:
     assert overfit_large_gap.overfit_warning is True
     assert overfit_large_gap.generalization_gap == 0.11
 
+    # Material Holdout regression must trigger overfit_warning even when dev_delta < 0.02
+    small_dev_holdout_drop = evaluate_generalization(0.9587, 0.9784, 0.9850, 0.8472)
+    assert small_dev_holdout_drop.status == "overfit_warning"
+    assert small_dev_holdout_drop.overfit_warning is True
+    assert small_dev_holdout_drop.dev_delta == 0.0197
+    assert small_dev_holdout_drop.holdout_delta == -0.1378
+
+    flat_dev_holdout_drop = evaluate_generalization(0.80, 0.80, 0.80, 0.77)
+    assert flat_dev_holdout_drop.status == "overfit_warning"
+    assert flat_dev_holdout_drop.overfit_warning is True
+
     no_gain = evaluate_generalization(0.80, 0.802, 0.79, 0.795)
     assert no_gain.status == "no_gain"
     assert no_gain.overfit_warning is False
