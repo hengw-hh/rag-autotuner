@@ -13,6 +13,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from src.targets.param_space import ParamSpace
+
 TargetKind = Literal["builtin_qdrant", "sqlite_hybrid", "http_rag"]
 
 _FTS_STRIP_RE = re.compile(
@@ -319,12 +321,16 @@ class ExternalTargetAdapter(ABC):
     def __init__(self, profile: TargetProfile) -> None:
         self.profile = profile
 
+    def param_space(self) -> ParamSpace | None:
+        """Return an optional dynamic ParamSpace schema for this target."""
+        return None
+
     @abstractmethod
     def inspect(self) -> TargetHealth:
         """Return live availability, corpus stats, and publish destination."""
 
     @abstractmethod
-    def baseline_config(self) -> ExternalSearchConfig:
+    def baseline_config(self) -> ExternalSearchConfig | dict[str, Any]:
         """Return this target's baseline query-time parameters."""
 
     @abstractmethod
@@ -339,7 +345,7 @@ class ExternalTargetAdapter(ABC):
     def evaluate_samples(
         self,
         samples: list[ExternalQuerySample],
-        config: ExternalSearchConfig,
+        config: ExternalSearchConfig | dict[str, Any],
         baseline_chars: float | None = None,
     ) -> tuple[ExternalEvalMetrics, list[ExternalQueryTrace]]:
         """Evaluate samples under config and return aggregated metrics + per-query traces."""
@@ -348,21 +354,23 @@ class ExternalTargetAdapter(ABC):
     def run_live_query(
         self,
         query: str,
-        baseline_cfg: ExternalSearchConfig | None = None,
-        tuned_cfg: ExternalSearchConfig | None = None,
+        baseline_cfg: ExternalSearchConfig | dict[str, Any] | None = None,
+        tuned_cfg: ExternalSearchConfig | dict[str, Any] | None = None,
     ) -> TargetLiveQueryResult:
         """Execute a live single-query comparison (Baseline vs Tuned)."""
 
     @abstractmethod
     def apply_config(
         self,
-        config: ExternalSearchConfig,
+        config: ExternalSearchConfig | dict[str, Any],
         apply_mode: str = "config_file",
         thread_id: str = "",
         reviewer: str = "",
     ) -> TargetApplyResult:
         """Persist or hot-apply an approved configuration to the target."""
 
-    def render_patch_snippet(self, config: ExternalSearchConfig) -> str:
+    def render_patch_snippet(self, config: ExternalSearchConfig | dict[str, Any]) -> str:
         """Render a human-readable config/patch snippet for the dashboard."""
-        return json.dumps(config.normalized_dict(), indent=2, ensure_ascii=False)
+        if isinstance(config, ExternalSearchConfig):
+            return json.dumps(config.normalized_dict(), indent=2, ensure_ascii=False)
+        return json.dumps(config, indent=2, ensure_ascii=False)

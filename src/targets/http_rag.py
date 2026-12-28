@@ -34,6 +34,7 @@ from src.targets.base import (
     load_flexible_dataset,
     split_stratified_dev_holdout,
 )
+from src.targets.param_space import ParamSpace
 from src.targets.sqlite_hybrid import (
     aggregate_external_traces,
     classify_external_failure,
@@ -59,6 +60,15 @@ class HttpRagTarget(ExternalTargetAdapter):
         self.health_url = (
             validate_target_url(str(s["health_url"])).rstrip("/") if s.get("health_url") else None
         )
+        self.schema_url = (
+            validate_target_url(str(s["schema_url"])).rstrip("/") if s.get("schema_url") else None
+        )
+        self._inline_param_space: ParamSpace | None = (
+            ParamSpace.model_validate(s["param_space"])
+            if s.get("param_space") is not None
+            else None
+        )
+        self._cached_param_space: ParamSpace | None = None
         self.webhook_secret = (
             str(s.get("webhook_secret") or os.getenv("WEBHOOK_SIGNING_SECRET", "")).strip() or None
         )
@@ -78,8 +88,60 @@ class HttpRagTarget(ExternalTargetAdapter):
         self.clients = clients or get_model_clients()
         self.judge = FaithfulnessJudge(clients=self.clients)
 
-    def baseline_config(self) -> ExternalSearchConfig:
+    def param_space(self) -> ParamSpace | None:
+        if self._inline_param_space is not None:
+            return self._inline_param_space
+        if self._cached_param_space is not None:
+            return self._cached_param_space
+        if self.schema_url:
+            try:
+                resp = self._request("GET", self.schema_url)
+                if resp.status_code < 400:
+                    data = resp.json()
+                    raw_ps = (
+                        data["param_space"]
+                        if isinstance(data, dict) and isinstance(data.get("param_space"), dict)
+                        else data
+                    )
+                    if isinstance(raw_ps, dict) and "params" in raw_ps:
+                        self._cached_param_space = ParamSpace.model_validate(raw_ps)
+                        return self._cached_param_space
+            except Exception:
+                return None
+        return None
+
+    def _normalize_config_dict(
+        self, config: ExternalSearchConfig | dict[str, Any]
+    ) -> dict[str, Any]:
+        if isinstance(config, ExternalSearchConfig):
+            return config.normalized_dict()
+        ps = self.param_space()
+        if ps is not None:
+            return ps.sanitize_config(config, hot_only=True)
+        return ExternalSearchConfig.model_validate(config).normalized_dict()
+
+    def _safe_failure_config(
+        self, config: ExternalSearchConfig | dict[str, Any]
+    ) -> ExternalSearchConfig:
+        if isinstance(config, ExternalSearchConfig):
+            return config
+        kwargs: dict[str, Any] = {}
+        raw_top_k = config.get("top_k")
+        if isinstance(raw_top_k, int) and not isinstance(raw_top_k, bool):
+            kwargs["top_k"] = max(1, min(10, raw_top_k))
+        raw_min_score = config.get("min_score")
+        if isinstance(raw_min_score, (int, float)) and not isinstance(raw_min_score, bool):
+            kwargs["min_score"] = max(0.0, min(0.95, float(raw_min_score)))
+        raw_min_vec = config.get("min_vector_score")
+        if isinstance(raw_min_vec, (int, float)) and not isinstance(raw_min_vec, bool):
+            kwargs["min_vector_score"] = max(0.0, min(0.95, float(raw_min_vec)))
+        return ExternalSearchConfig(**kwargs)
+
+    def baseline_config(self) -> ExternalSearchConfig | dict[str, Any]:
         raw = self.profile.settings.get("baseline_config")
+        ps = self.param_space()
+        if ps is not None:
+            return ps.sanitize_config(raw if isinstance(raw, dict) else {}, hot_only=True)
         if isinstance(raw, dict):
             return ExternalSearchConfig.model_validate(raw)
         return ExternalSearchConfig()
@@ -128,6 +190,8 @@ class HttpRagTarget(ExternalTargetAdapter):
                 reachable = False
                 err = f"Health check failed: {exc}"
 
+        ps = self.param_space()
+
         return TargetHealth(
             target_id=self.profile.target_id,
             name=self.profile.name,
@@ -142,6 +206,9 @@ class HttpRagTarget(ExternalTargetAdapter):
                 "query_url": self.query_url,
                 "apply_url": self.apply_url,
                 "health_url": self.health_url,
+                "schema_url": self.schema_url,
+                "has_custom_param_space": ps is not None,
+                "hot_param_names": sorted(ps.hot_param_names()) if ps is not None else [],
                 "dataset_path": str(self.dataset_path),
             },
             error=err,
@@ -158,13 +225,13 @@ class HttpRagTarget(ExternalTargetAdapter):
     def _call_query(
         self,
         query: str,
-        config: ExternalSearchConfig,
+        config: ExternalSearchConfig | dict[str, Any],
     ) -> tuple[list[TargetQueryHit], list[TargetQueryHit], float, float, str, bool]:
         t0 = time.perf_counter()
         resp = self._request(
             "POST",
             self.query_url,
-            json_body={"query": query, "config": config.normalized_dict()},
+            json_body={"query": query, "config": self._normalize_config_dict(config)},
         )
         resp.raise_for_status()
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -226,12 +293,13 @@ class HttpRagTarget(ExternalTargetAdapter):
     def evaluate_samples(
         self,
         samples: list[ExternalQuerySample],
-        config: ExternalSearchConfig,
+        config: ExternalSearchConfig | dict[str, Any],
         baseline_chars: float | None = None,
     ) -> tuple[ExternalEvalMetrics, list[ExternalQueryTrace]]:
         traces: list[ExternalQueryTrace] = []
         embed_times: list[float] = []
         search_times: list[float] = []
+        failure_cfg = self._safe_failure_config(config)
 
         for sample in samples:
             hits, raw_top5, emb_ms, s_ms, answer, abstained = self._call_query(sample.query, config)
@@ -265,7 +333,7 @@ class HttpRagTarget(ExternalTargetAdapter):
                         0.0,
                     )
                 f_cat, f_detail = classify_external_failure(
-                    sample, config, hits, raw_top5, matched, cov, abstained=abstained
+                    sample, failure_cfg, hits, raw_top5, matched, cov, abstained=abstained
                 )
                 traces.append(
                     ExternalQueryTrace(
@@ -296,7 +364,7 @@ class HttpRagTarget(ExternalTargetAdapter):
             else:
                 is_fp = len(hits) > 0
                 f_cat, f_detail = classify_external_failure(
-                    sample, config, hits, raw_top5, [], 0.0, abstained=abstained
+                    sample, failure_cfg, hits, raw_top5, [], 0.0, abstained=abstained
                 )
                 traces.append(
                     ExternalQueryTrace(
@@ -328,11 +396,11 @@ class HttpRagTarget(ExternalTargetAdapter):
     def run_live_query(
         self,
         query: str,
-        baseline_cfg: ExternalSearchConfig | None = None,
-        tuned_cfg: ExternalSearchConfig | None = None,
+        baseline_cfg: ExternalSearchConfig | dict[str, Any] | None = None,
+        tuned_cfg: ExternalSearchConfig | dict[str, Any] | None = None,
     ) -> TargetLiveQueryResult:
-        b_cfg = baseline_cfg or self.baseline_config()
-        t_cfg = tuned_cfg or b_cfg
+        b_cfg = baseline_cfg if baseline_cfg is not None else self.baseline_config()
+        t_cfg = tuned_cfg if tuned_cfg is not None else b_cfg
         b_hits, b_raw, emb_ms, b_ms, b_ans, b_abs = self._call_query(query, b_cfg)
         t_hits, _, _, t_ms, t_ans, t_abs = self._call_query(query, t_cfg)
         return TargetLiveQueryResult(
@@ -340,7 +408,7 @@ class HttpRagTarget(ExternalTargetAdapter):
             query=query,
             embed_ms=emb_ms,
             baseline={
-                "config": b_cfg.normalized_dict(),
+                "config": self._normalize_config_dict(b_cfg),
                 "search_ms": b_ms,
                 "hit_count": len(b_hits),
                 "answer": b_ans,
@@ -349,7 +417,7 @@ class HttpRagTarget(ExternalTargetAdapter):
                 "raw_top5": [h.model_dump(mode="json") for h in b_raw],
             },
             tuned={
-                "config": t_cfg.normalized_dict(),
+                "config": self._normalize_config_dict(t_cfg),
                 "search_ms": t_ms,
                 "hit_count": len(t_hits),
                 "answer": t_ans,
@@ -360,7 +428,7 @@ class HttpRagTarget(ExternalTargetAdapter):
 
     def apply_config(
         self,
-        config: ExternalSearchConfig,
+        config: ExternalSearchConfig | dict[str, Any],
         apply_mode: str = "config_file",
         thread_id: str = "",
         reviewer: str = "",
@@ -370,7 +438,7 @@ class HttpRagTarget(ExternalTargetAdapter):
             "thread_id": thread_id,
             "reviewer": reviewer,
             "applied_at": datetime.now(UTC).isoformat(),
-            "config": config.normalized_dict(),
+            "config": self._normalize_config_dict(config),
         }
         self.publish_config_path.parent.mkdir(parents=True, exist_ok=True)
         self.publish_config_path.write_text(
@@ -404,3 +472,6 @@ class HttpRagTarget(ExternalTargetAdapter):
             destination=str(self.publish_config_path),
             summary=f"Saved tuned config to {self.publish_config_path}.",
         )
+
+    def render_patch_snippet(self, config: ExternalSearchConfig | dict[str, Any]) -> str:
+        return json.dumps(self._normalize_config_dict(config), indent=2, ensure_ascii=False)

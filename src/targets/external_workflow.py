@@ -6,7 +6,7 @@ import json
 import operator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send, interrupt
@@ -23,6 +23,7 @@ from src.targets.base import (
     ExternalTargetAdapter,
     OptimizationRecommendation,
 )
+from src.targets.param_space import ParamSpace
 
 HARD_MAX_ROUNDS = 3
 
@@ -108,6 +109,71 @@ def _pct_delta(base: float, new: float) -> float:
     return 0.0 if base == 0 else round(((new - base) / base) * 100.0, 2)
 
 
+def _domain_allowed_names(
+    ps: ParamSpace, domain: Literal["retrieval", "grounding"]
+) -> set[str]:
+    names = ps.domain_param_names(domain)
+    if names:
+        return names
+    general = {p.name for p in ps.params if p.hot_applicable and p.domain == "general"}
+    return general or ps.hot_param_names()
+
+
+def _propose_schema_domain_changes(
+    ps: ParamSpace,
+    cur_dict: dict[str, Any],
+    allowed: set[str],
+    domain: Literal["retrieval", "grounding"],
+    round_num: int,
+    dev_m: ExternalEvalMetrics,
+    cases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    raw_changes: dict[str, Any] = {}
+    for spec in ps.params:
+        if spec.name not in allowed or not spec.hot_applicable:
+            continue
+        cur_val = cur_dict[spec.name]
+        if spec.type == "bool":
+            if domain == "grounding" and not bool(cur_val):
+                raw_changes[spec.name] = True
+            else:
+                raw_changes[spec.name] = not bool(cur_val)
+        elif spec.type == "enum" and len(spec.choices) > 1:
+            idx = spec.choices.index(cur_val) if cur_val in spec.choices else 0
+            raw_changes[spec.name] = spec.choices[(idx + round_num) % len(spec.choices)]
+        elif spec.type == "int":
+            step = spec.effective_step()
+            up_val = float(cur_val) + step
+            candidate = (
+                up_val
+                if (spec.max_value is None or up_val <= spec.max_value)
+                else float(cur_val) - step
+            )
+            raw_changes[spec.name] = candidate
+        elif spec.type == "float":
+            step = spec.effective_step()
+            low_name = spec.name.lower()
+            if domain == "grounding" and dev_m.false_positive_rate > 0.0:
+                delta = step
+            elif ("threshold" in low_name or "min" in low_name) and (
+                dev_m.hit_rate < 1.0 or bool(cases)
+            ):
+                delta = -step
+            else:
+                delta = step if (round_num % 2 == 1) else -step
+            cand = float(cur_val) + delta
+            if spec.min_value is not None and cand < spec.min_value:
+                cand = float(cur_val) + abs(delta)
+            elif spec.max_value is not None and cand > spec.max_value:
+                cand = float(cur_val) - abs(delta)
+            raw_changes[spec.name] = cand
+
+    if not raw_changes:
+        return {}
+    sanitized = ps.sanitize_config({**cur_dict, **raw_changes}, hot_only=True)
+    return {k: sanitized[k] for k in sorted(raw_changes) if k in allowed}
+
+
 def build_external_target_workflow(
     adapter: ExternalTargetAdapter,
     checkpointer: Any,
@@ -115,22 +181,40 @@ def build_external_target_workflow(
 ) -> Any:
     """Compile the unified LangGraph multi-agent workflow bound to any ExternalTargetAdapter."""
     resolved_clients = clients or get_model_clients()
+    ps = adapter.param_space()
 
     def eval_baseline(state: ExternalTunerState) -> dict[str, Any]:
         dev_samples = adapter.load_dev_samples()
-        base_cfg = (
-            ExternalSearchConfig.model_validate(state["baseline_config"])
-            if state.get("baseline_config")
-            else adapter.baseline_config()
-        )
-        metrics, traces = adapter.evaluate_samples(dev_samples, base_cfg)
+        if ps is not None:
+            raw_base = state.get("baseline_config") or adapter.baseline_config()
+            if isinstance(raw_base, ExternalSearchConfig):
+                raw_base = raw_base.normalized_dict()
+            base_dict = ps.sanitize_config(
+                raw_base if isinstance(raw_base, dict) else {}, hot_only=True
+            )
+            base_fp = ps.fingerprint(base_dict)
+            metrics, traces = adapter.evaluate_samples(dev_samples, base_dict)
+        else:
+            raw_base_cfg = (
+                ExternalSearchConfig.model_validate(state["baseline_config"])
+                if state.get("baseline_config")
+                else adapter.baseline_config()
+            )
+            base_cfg = (
+                raw_base_cfg
+                if isinstance(raw_base_cfg, ExternalSearchConfig)
+                else ExternalSearchConfig.model_validate(raw_base_cfg)
+            )
+            base_dict = base_cfg.normalized_dict()
+            base_fp = base_cfg.fingerprint()
+            metrics, traces = adapter.evaluate_samples(dev_samples, base_cfg)
         m_dict = metrics.model_dump(mode="json")
         t_list = [t.model_dump(mode="json") for t in traces]
         baseline_entry = {
             "round_num": 0,
             "label": "Baseline",
             "track": "baseline",
-            "config": base_cfg.normalized_dict(),
+            "config": base_dict,
             "rationale": "Current target baseline configuration.",
             "dev_metrics": m_dict,
         }
@@ -138,15 +222,15 @@ def build_external_target_workflow(
             "current_round": 0,
             "no_improve_streak": 0,
             "stop_reason": "",
-            "baseline_config": base_cfg.normalized_dict(),
+            "baseline_config": base_dict,
             "baseline_dev_metrics": m_dict,
             "baseline_dev_traces": t_list,
-            "best_config": base_cfg.normalized_dict(),
+            "best_config": base_dict,
             "best_dev_metrics": m_dict,
             "best_dev_traces": t_list,
-            "best_config_only": base_cfg.normalized_dict(),
+            "best_config_only": base_dict,
             "best_config_only_dev_metrics": m_dict,
-            "tested_fingerprints": [base_cfg.fingerprint()],
+            "tested_fingerprints": [base_fp],
             "round_summaries": [],
             "all_candidates": [baseline_entry],
             "round_experiments": [{"__reset__": True}],
@@ -188,7 +272,6 @@ def build_external_target_workflow(
         round_num = int(state["current_round"])
         cases = list(state.get("triaged_retrieval_cases", []))
         dev_m = ExternalEvalMetrics.model_validate(state["best_dev_metrics"])
-        cur_cfg = ExternalSearchConfig.model_validate(state["best_config"])
 
         if not cases and round_num > 1:
             prop = {
@@ -204,6 +287,92 @@ def build_external_target_workflow(
             }
             return {"retrieval_proposal": prop, "specialist_traces": [prop]}
 
+        if ps is not None:
+            cur_dict = ps.sanitize_config(state["best_config"], hot_only=True)
+            allowed = _domain_allowed_names(ps, "retrieval")
+            proposed = _propose_schema_domain_changes(
+                ps, cur_dict, allowed, "retrieval", round_num, dev_m, cases
+            )
+            tool_calls = [
+                {
+                    "step": 1,
+                    "tool_name": "inspect_vector_margin",
+                    "result_summary": (
+                        f"hit_rate={dev_m.hit_rate:.1%}, term_cov={dev_m.term_coverage:.1%}, "
+                        f"margin={dev_m.score_margin:+.3f}"
+                    ),
+                },
+                {
+                    "step": 2,
+                    "tool_name": "inspect_retrieval_drops",
+                    "result_summary": (
+                        f"inspected={len(cases)} retrieval cases; "
+                        f"domain_params={sorted(allowed)}"
+                    ),
+                },
+            ]
+            rationale = (
+                f"Schema-driven retrieval tuning across {sorted(allowed)}: "
+                f"proposing {proposed}."
+            )
+            reasoning_mode = "deterministic_mock"
+            if not resolved_clients.mock_mode:
+                allowed_specs = [
+                    p.model_dump(mode="json") for p in ps.params if p.name in allowed
+                ]
+                try:
+                    llm_out = resolved_clients.structured_chat(
+                        (
+                            "You are the Retrieval Specialist tuning a schema-driven RAG target. "
+                            "Return JSON with keys: proposed_changes (strict subset of allowed "
+                            "ParamSpec names respecting min/max/choices) and rationale (string)."
+                        ),
+                        json.dumps(
+                            {
+                                "allowed_param_specs": allowed_specs,
+                                "current_config": cur_dict,
+                                "metrics": dev_m.model_dump(mode="json"),
+                                "bad_cases": [
+                                    {"id": c.get("sample_id"), "detail": c.get("failure_detail")}
+                                    for c in cases[:6]
+                                ],
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+                    raw_llm_changes = llm_out.get("proposed_changes")
+                    if isinstance(raw_llm_changes, dict):
+                        filtered = {
+                            k: v for k, v in raw_llm_changes.items() if k in allowed
+                        }
+                        if filtered:
+                            sanitized = ps.sanitize_config(
+                                {**cur_dict, **filtered}, hot_only=True
+                            )
+                            proposed = {k: sanitized[k] for k in sorted(filtered)}
+                    if isinstance(llm_out.get("rationale"), str) and llm_out["rationale"].strip():
+                        rationale = llm_out["rationale"].strip()
+                        reasoning_mode = "llm"
+                    else:
+                        reasoning_mode = "llm_fallback"
+                except Exception:
+                    reasoning_mode = "llm_fallback"
+
+            prop = {
+                "specialist": "retrieval_specialist",
+                "round_num": round_num,
+                "skipped": False,
+                "skip_reason": "",
+                "reasoning_mode": reasoning_mode,
+                "tool_steps_used": len(tool_calls),
+                "tool_calls": tool_calls,
+                "proposed_changes": proposed,
+                "rationale": rationale,
+                "confidence": 0.88,
+            }
+            return {"retrieval_proposal": prop, "specialist_traces": [prop]}
+
+        cur_cfg = ExternalSearchConfig.model_validate(state["best_config"])
         safe_mid = round(
             max(0.40, min(0.46, (dev_m.max_neg_vector_score + dev_m.min_pos_vector_score) / 2.0)),
             2,
@@ -307,6 +476,96 @@ def build_external_target_workflow(
             }
             return {"grounding_proposal": prop, "specialist_traces": [prop]}
 
+        if ps is not None:
+            cur_dict = ps.sanitize_config(state["best_config"], hot_only=True)
+            allowed = _domain_allowed_names(ps, "grounding")
+            proposed = _propose_schema_domain_changes(
+                ps, cur_dict, allowed, "grounding", round_num, dev_m, cases
+            )
+            tool_calls = [
+                {
+                    "step": 1,
+                    "tool_name": "inspect_negative_ceiling",
+                    "result_summary": (
+                        f"fp_rate={dev_m.false_positive_rate:.1%}, "
+                        f"abstain_acc={dev_m.abstain_accuracy:.1%}"
+                    ),
+                },
+                {
+                    "step": 2,
+                    "tool_name": "inspect_entity_diversity",
+                    "result_summary": (
+                        f"inspected={len(cases)} grounding cases; "
+                        f"domain_params={sorted(allowed)}"
+                    ),
+                },
+            ]
+            rationale = (
+                f"Schema-driven grounding tuning across {sorted(allowed)}: "
+                f"proposing {proposed}."
+            )
+            reasoning_mode = "deterministic_mock"
+            if not resolved_clients.mock_mode:
+                allowed_specs = [
+                    p.model_dump(mode="json") for p in ps.params if p.name in allowed
+                ]
+                try:
+                    llm_out = resolved_clients.structured_chat(
+                        (
+                            "You are the Grounding Specialist tuning abstention, reranking, "
+                            "and faithfulness for a schema-driven RAG target. Return JSON with "
+                            "keys: proposed_changes (strict subset of allowed ParamSpec names "
+                            "respecting min/max/choices) and rationale (string)."
+                        ),
+                        json.dumps(
+                            {
+                                "allowed_param_specs": allowed_specs,
+                                "current_config": cur_dict,
+                                "metrics": dev_m.model_dump(mode="json"),
+                                "bad_cases": [
+                                    {
+                                        "id": c.get("sample_id"),
+                                        "faithfulness": c.get("faithfulness"),
+                                        "detail": c.get("failure_detail"),
+                                    }
+                                    for c in cases[:6]
+                                ],
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+                    raw_llm_changes = llm_out.get("proposed_changes")
+                    if isinstance(raw_llm_changes, dict):
+                        filtered = {
+                            k: v for k, v in raw_llm_changes.items() if k in allowed
+                        }
+                        if filtered:
+                            sanitized = ps.sanitize_config(
+                                {**cur_dict, **filtered}, hot_only=True
+                            )
+                            proposed = {k: sanitized[k] for k in sorted(filtered)}
+                    if isinstance(llm_out.get("rationale"), str) and llm_out["rationale"].strip():
+                        rationale = llm_out["rationale"].strip()
+                        reasoning_mode = "llm"
+                    else:
+                        reasoning_mode = "llm_fallback"
+                except Exception:
+                    reasoning_mode = "llm_fallback"
+
+            prop = {
+                "specialist": "grounding_specialist",
+                "round_num": round_num,
+                "skipped": False,
+                "skip_reason": "",
+                "reasoning_mode": reasoning_mode,
+                "tool_steps_used": len(tool_calls),
+                "tool_calls": tool_calls,
+                "proposed_changes": proposed,
+                "rationale": rationale,
+                "confidence": 0.90,
+            }
+            return {"grounding_proposal": prop, "specialist_traces": [prop]}
+
         has_dup = any(
             c.get("failure_category") == ExternalFailureCategory.ENTITY_DUPLICATION.value
             for c in cases
@@ -387,6 +646,82 @@ def build_external_target_workflow(
         round_num = int(state["current_round"])
         dev_m = ExternalEvalMetrics.model_validate(state["baseline_dev_metrics"])
         tested = set(state.get("tested_fingerprints", []))
+
+        if ps is not None:
+            ret_prop = state.get("retrieval_proposal") or {}
+            grd_prop = state.get("grounding_proposal") or {}
+            ret_changes = (
+                ret_prop.get("proposed_changes", {})
+                if not ret_prop.get("skipped")
+                else {}
+            )
+            grd_changes = (
+                grd_prop.get("proposed_changes", {})
+                if not grd_prop.get("skipped")
+                else {}
+            )
+            conflicts: list[dict[str, Any]] = []
+            proposed_hints: dict[str, Any] = dict(ret_changes)
+            for key, val in grd_changes.items():
+                if key in proposed_hints and proposed_hints[key] != val:
+                    conflicts.append(
+                        {
+                            "conflict_type": "PARAM_PROPOSAL_CONFLICT",
+                            "description": (
+                                f"Specialists disagreed on '{key}': retrieval={proposed_hints[key]}"
+                                f" vs grounding={val}."
+                            ),
+                            "resolution_strategy": (
+                                "Prefer grounding guard when false_positive_rate > 0, "
+                                "otherwise test both via hint + coordinate probes."
+                            ),
+                        }
+                    )
+                    if dev_m.false_positive_rate > 0.0:
+                        proposed_hints[key] = val
+                else:
+                    proposed_hints[key] = val
+
+            non_hot = ps.non_hot_specs()
+            if non_hot:
+                conflicts.append(
+                    {
+                        "conflict_type": "NON_HOT_PARAMETER_BOUNDARY",
+                        "description": (
+                            f"Excluded {len(non_hot)} non-hot param(s) "
+                            f"({', '.join(p.name for p in non_hot)}) from query-time search."
+                        ),
+                        "resolution_strategy": (
+                            "Optimize hot_applicable=True params now and route structural "
+                            "params to engineering_advice_track."
+                        ),
+                    }
+                )
+
+            selected, dedup = ps.propose_candidates(
+                state["best_config"],
+                round_num=round_num,
+                tested_fingerprints=tested,
+                proposed_hints=proposed_hints,
+                max_candidates=3,
+            )
+            summary = (
+                f"Round {round_num} schema-driven arbitration emitted {len(selected)} unique "
+                f"hot-apply candidate(s) (resolved {len(conflicts)} conflict(s), "
+                f"deduplicated {dedup})."
+            )
+            arb_trace = {
+                "round_num": round_num,
+                "conflicts": conflicts,
+                "selected_candidates": selected,
+                "deduplicated_count": dedup,
+                "summary": summary,
+            }
+            return {
+                "arbitration_result": arb_trace,
+                "candidate_configs": selected,
+                "arbitration_traces": [arb_trace],
+            }
 
         safe_vec = round(
             max(0.42, min(0.46, (dev_m.max_neg_vector_score + dev_m.min_pos_vector_score) / 2.0)),
@@ -565,10 +900,19 @@ def build_external_target_workflow(
 
     def run_experiment(payload: dict[str, Any]) -> dict[str, Any]:
         dev_samples = adapter.load_dev_samples()
-        cfg = ExternalSearchConfig.model_validate(payload["config"])
-        metrics, traces = adapter.evaluate_samples(
-            dev_samples, cfg, baseline_chars=float(payload["baseline_chars"])
-        )
+        if ps is not None:
+            cfg_dict = ps.sanitize_config(payload["config"], hot_only=True)
+            cfg_fp = ps.fingerprint(cfg_dict)
+            metrics, traces = adapter.evaluate_samples(
+                dev_samples, cfg_dict, baseline_chars=float(payload["baseline_chars"])
+            )
+        else:
+            cfg = ExternalSearchConfig.model_validate(payload["config"])
+            cfg_dict = cfg.normalized_dict()
+            cfg_fp = cfg.fingerprint()
+            metrics, traces = adapter.evaluate_samples(
+                dev_samples, cfg, baseline_chars=float(payload["baseline_chars"])
+            )
         return {
             "round_experiments": [
                 {
@@ -576,8 +920,8 @@ def build_external_target_workflow(
                     "label": payload["label"],
                     "track": payload["track"],
                     "rationale": payload["rationale"],
-                    "config": cfg.normalized_dict(),
-                    "fingerprint": cfg.fingerprint(),
+                    "config": cfg_dict,
+                    "fingerprint": cfg_fp,
                     "metrics": metrics.model_dump(mode="json"),
                     "traces": [t.model_dump(mode="json") for t in traces],
                 }
@@ -686,8 +1030,16 @@ def build_external_target_workflow(
     def eval_holdout(state: ExternalTunerState) -> dict[str, Any]:
         """ONLY stage permitted to read the target's blind Holdout split."""
         holdout_samples = adapter.load_holdout_samples()
-        base_cfg = ExternalSearchConfig.model_validate(state["baseline_config"])
-        best_cfg = ExternalSearchConfig.model_validate(state["best_config"])
+        if ps is not None:
+            base_cfg: ExternalSearchConfig | dict[str, Any] = ps.sanitize_config(
+                state["baseline_config"], hot_only=True
+            )
+            best_cfg: ExternalSearchConfig | dict[str, Any] = ps.sanitize_config(
+                state["best_config"], hot_only=True
+            )
+        else:
+            base_cfg = ExternalSearchConfig.model_validate(state["baseline_config"])
+            best_cfg = ExternalSearchConfig.model_validate(state["best_config"])
 
         base_m, base_traces = adapter.evaluate_samples(holdout_samples, base_cfg)
         best_m, best_traces = adapter.evaluate_samples(
@@ -706,10 +1058,19 @@ def build_external_target_workflow(
         base_hold = ExternalEvalMetrics.model_validate(state["baseline_holdout_metrics"])
         best_hold = ExternalEvalMetrics.model_validate(state["best_holdout_metrics"])
 
-        base_cfg = ExternalSearchConfig.model_validate(state["baseline_config"])
-        best_cfg = ExternalSearchConfig.model_validate(state["best_config"])
-        b_dict = base_cfg.normalized_dict()
-        t_dict = best_cfg.normalized_dict()
+        if ps is not None:
+            b_dict = ps.sanitize_config(state["baseline_config"], hot_only=True)
+            t_dict = ps.sanitize_config(state["best_config"], hot_only=True)
+            best_cfg_for_snippet: ExternalSearchConfig | dict[str, Any] = t_dict
+            hot_names = ps.hot_param_names()
+        else:
+            base_cfg = ExternalSearchConfig.model_validate(state["baseline_config"])
+            best_cfg = ExternalSearchConfig.model_validate(state["best_config"])
+            b_dict = base_cfg.normalized_dict()
+            t_dict = best_cfg.normalized_dict()
+            best_cfg_for_snippet = best_cfg
+            hot_names = set(b_dict.keys())
+
         param_diffs = [
             {"param": k, "baseline": b_dict[k], "best": t_dict[k]}
             for k in b_dict
@@ -769,26 +1130,35 @@ def build_external_target_workflow(
             key=lambda x: (x["category"] != "positive", -x["top_vector_score"]),
         )
 
-        gate_drops = [
-            t["sample_id"]
-            for t in state["baseline_dev_traces"]
-            if t.get("failure_category") == ExternalFailureCategory.VECTOR_GATE_DROP.value
-        ]
-        dups = [
-            t["sample_id"]
-            for t in state["baseline_dev_traces"]
-            if t.get("failure_category") == ExternalFailureCategory.ENTITY_DUPLICATION.value
-        ]
+        gate_drops = list(
+            dict.fromkeys(
+                t["sample_id"]
+                for t in (list(state["baseline_dev_traces"]) + list(state["best_dev_traces"]))
+                if t.get("failure_category") == ExternalFailureCategory.VECTOR_GATE_DROP.value
+            )
+        )
+        dups = list(
+            dict.fromkeys(
+                t["sample_id"]
+                for t in (list(state["baseline_dev_traces"]) + list(state["best_dev_traces"]))
+                if t.get("failure_category") == ExternalFailureCategory.ENTITY_DUPLICATION.value
+            )
+        )
         target_file = str(
             adapter.profile.settings.get("js_source_path")
             or adapter.profile.settings.get("apply_url")
             or adapter.profile.settings.get("publish_config_path")
             or f"configs/targets/{adapter.profile.target_id}.tuned.json"
         )
+        tuned_summary = ", ".join(f"{k}={v}" for k, v in t_dict.items())
         recommendations = [
             OptimizationRecommendation(
                 priority="P0",
-                title="Apply tuned hybrid parameters with FTS5 rescue and per-entity dedup",
+                title=(
+                    "Apply tuned schema-driven hot parameters"
+                    if ps is not None
+                    else "Apply tuned hybrid parameters with FTS5 rescue and per-entity dedup"
+                ),
                 target_file=target_file,
                 failure_category=(
                     ExternalFailureCategory.VECTOR_GATE_DROP.value
@@ -799,16 +1169,9 @@ def build_external_target_workflow(
                 root_cause=(
                     f"Dev positive/negative vector boundary is "
                     f"[{base_dev.max_neg_vector_score:.3f}, {base_dev.min_pos_vector_score:.3f}]. "
-                    "Hard vector gate drops exact-keyword hits while duplicate entity chunks "
-                    "crowd narrow top_k slots."
+                    "Baseline query-time parameters under-recall or leak noise on Dev failures."
                 ),
-                recommended_change=(
-                    f"Apply top_k={best_cfg.top_k}, min_score={best_cfg.min_score}, "
-                    f"min_vector_score={best_cfg.min_vector_score}, "
-                    f"vector_weight={best_cfg.vector_weight}, text_weight={best_cfg.text_weight}, "
-                    f"max_chunks_per_entity={best_cfg.max_chunks_per_entity}, "
-                    f"fts_rescue_min_vector={best_cfg.fts_rescue_min_vector}."
-                ),
+                recommended_change=f"Apply {tuned_summary}.",
                 measured_impact=(
                     f"Dev composite {base_dev.composite_score:.4f} -> "
                     f"{best_dev.composite_score:.4f} (HitRate {base_dev.hit_rate:.1%} -> "
@@ -826,16 +1189,101 @@ def build_external_target_workflow(
                 failure_category=ExternalFailureCategory.TOP_K_TRUNCATION.value,
                 affected_queries=[],
                 root_cause=(
-                    "Larger top_k values (>=4) inflate context chars past 2.2x baseline without "
-                    "additional recall gain over entity-diverse top_k=3."
+                    "Oversized retrieval fan-out inflates context chars past 2.2x baseline "
+                    "without proportional recall gain."
                 ),
-                recommended_change="Keep top_k<=3 and verify 0% negative FP on every re-index.",
+                recommended_change="Verify 0% negative FP and context budget on every re-index.",
                 measured_impact=(
                     f"Search P95 {best_dev.search_p95_ms:.1f}ms, Embed P95 "
                     f"{base_dev.embed_p95_ms:.1f}ms, Avg Chars {best_dev.avg_returned_chars:.0f}."
                 ),
             ).model_dump(mode="json"),
         ]
+
+        hot_apply_track = {
+            "supported": True,
+            "schema_driven": ps is not None,
+            "param_names": sorted(hot_names),
+            "baseline_config": b_dict,
+            "best_config": t_dict,
+            "param_diffs": param_diffs,
+            "apply_destination": target_file,
+            "ready_to_apply": len(param_diffs) > 0 and not best_hold.guardrail_violated,
+        }
+
+        engineering_advice_track: list[dict[str, Any]] = []
+        if ps is not None:
+            for spec in ps.non_hot_specs():
+                engineering_advice_track.append(
+                    {
+                        "priority": "P1",
+                        "category": "NON_HOT_PARAMETER",
+                        "title": f"Offline / re-index parameter required: {spec.name}",
+                        "evidence": (
+                            f"Parameter '{spec.name}' (default={spec.default}, type={spec.type}, "
+                            f"domain={spec.domain}) is marked hot_applicable=False and excluded "
+                            "from query-time hot-apply tuning."
+                        ),
+                        "recommendation": (
+                            spec.description.strip()
+                            or f"Adjust '{spec.name}' via offline re-indexing or code deployment, "
+                            "then re-run AutoTuner to measure structural improvement."
+                        ),
+                    }
+                )
+
+        if dups and "max_chunks_per_entity" not in hot_names:
+            engineering_advice_track.append(
+                {
+                    "priority": "P0",
+                    "category": "ENTITY_DUPLICATION",
+                    "title": "Add per-entity chunk deduplication to retrieval pipeline",
+                    "evidence": (
+                        f"Detected {len(dups)} ENTITY_DUPLICATION failure(s) "
+                        f"({', '.join(dups[:6])}), but 'max_chunks_per_entity' is not exposed "
+                        "in hot-applicable parameters."
+                    ),
+                    "recommendation": (
+                        "Cap duplicate chunks per document/entity during top-k selection "
+                        "(e.g., max_chunks_per_entity=1) or expose it in ParamSpace."
+                    ),
+                }
+            )
+
+        if gate_drops and "fts_rescue_min_vector" not in hot_names:
+            engineering_advice_track.append(
+                {
+                    "priority": "P0",
+                    "category": "VECTOR_GATE_DROP",
+                    "title": "Add lexical/FTS rescue path for hard vector threshold drops",
+                    "evidence": (
+                        f"Detected {len(gate_drops)} VECTOR_GATE_DROP failure(s) "
+                        f"({', '.join(gate_drops[:6])}), but 'fts_rescue_min_vector' is not "
+                        "exposed in hot-applicable parameters."
+                    ),
+                    "recommendation": (
+                        "Implement a lexical/BM25/FTS rescue fallback for exact-term hits "
+                        "below the dense vector gate, or expose fts_rescue_min_vector."
+                    ),
+                }
+            )
+
+        if best_dev.search_p95_ms >= 100.0:
+            engineering_advice_track.append(
+                {
+                    "priority": "P1",
+                    "category": "LATENCY_BOTTLENECK",
+                    "title": f"High search P95 latency ({best_dev.search_p95_ms:.1f} ms >= 100 ms)",
+                    "evidence": (
+                        f"Measured Dev search P95 is {best_dev.search_p95_ms:.1f} ms "
+                        f"(Holdout P95: {best_hold.search_p95_ms:.1f} ms), exceeding 100 ms."
+                    ),
+                    "recommendation": (
+                        "Audit vector ANN index settings (HNSW ef_search / IVF nprobe), "
+                        "trigram/FTS indexes, and reranker batching to cut query-time latency."
+                    ),
+                }
+            )
 
         std_base_dev = _to_standard_metrics(base_dev)
         std_best_dev = _to_standard_metrics(best_dev)
@@ -905,7 +1353,9 @@ def build_external_target_workflow(
             "score_distribution": score_dist,
             "candidates": list(state.get("all_candidates", [])),
             "optimization_plan": recommendations,
-            "config_patch": adapter.render_patch_snippet(best_cfg),
+            "hot_apply_track": hot_apply_track,
+            "engineering_advice_track": engineering_advice_track,
+            "config_patch": adapter.render_patch_snippet(best_cfg_for_snippet),
             "baseline_traces": all_base_traces,
             "tuned_traces": all_best_traces,
             "supports_source_patch": bool(
@@ -951,9 +1401,13 @@ def build_external_target_workflow(
         apply_res_dict: dict[str, Any] | None = None
         published_path: str | None = None
         if approved:
-            best_cfg = ExternalSearchConfig.model_validate(state["best_config"])
+            best_cfg_to_apply: ExternalSearchConfig | dict[str, Any] = (
+                ps.sanitize_config(state["best_config"], hot_only=True)
+                if ps is not None
+                else ExternalSearchConfig.model_validate(state["best_config"])
+            )
             apply_res = adapter.apply_config(
-                best_cfg,
+                best_cfg_to_apply,
                 apply_mode=apply_mode,
                 thread_id=state["thread_id"],
                 reviewer=reviewer,

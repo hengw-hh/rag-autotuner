@@ -38,6 +38,7 @@ from src.targets.base import (
 )
 from src.targets.builtin import BuiltInQdrantTarget
 from src.targets.external_workflow import build_external_target_workflow
+from src.targets.param_space import ParamSpace
 from src.targets.registry import BUILTIN_TARGET_ID, TargetRegistry
 
 WEB_INDEX_PATH = Path(__file__).resolve().parent.parent.parent / "web" / "index.html"
@@ -258,11 +259,30 @@ class RunManager:
                 )
             )
         else:
-            ext_cfg = (
-                ExternalSearchConfig.model_validate(req.baseline_config)
-                if req.baseline_config
-                else adapter.baseline_config()
-            )
+            ps = adapter.param_space()
+            if ps is not None:
+                raw_base = (
+                    req.baseline_config
+                    if req.baseline_config is not None
+                    else adapter.baseline_config()
+                )
+                if isinstance(raw_base, ExternalSearchConfig):
+                    raw_base = raw_base.normalized_dict()
+                ext_cfg_dict = ps.sanitize_config(
+                    raw_base if isinstance(raw_base, dict) else {},
+                    hot_only=True,
+                )
+            else:
+                ext_cfg = (
+                    ExternalSearchConfig.model_validate(req.baseline_config)
+                    if req.baseline_config
+                    else adapter.baseline_config()
+                )
+                ext_cfg_dict = (
+                    ext_cfg.normalized_dict()
+                    if isinstance(ext_cfg, ExternalSearchConfig)
+                    else dict(ext_cfg)
+                )
             initial_state = {
                 "thread_id": thread_id,
                 "target_id": adapter.profile.target_id,
@@ -271,7 +291,7 @@ class RunManager:
                 "report_dir": str(self.report_dir),
                 "max_rounds": req.max_rounds,
                 "min_delta": 0.005,
-                "baseline_config": ext_cfg.normalized_dict(),
+                "baseline_config": ext_cfg_dict,
                 "specialist_traces": [],
                 "arbitration_traces": [],
                 "round_experiments": [],
@@ -769,13 +789,24 @@ class RunManager:
             t_cfg = RAGConfig.model_validate(t_raw) if t_raw else None
             res = adapter.run_live_query(req.query, baseline_cfg=b_cfg, tuned_cfg=t_cfg)
         else:
-            b_cfg = (
-                ExternalSearchConfig.model_validate(req.baseline_config)
-                if req.baseline_config
-                else None
-            )
+            ps = adapter.param_space()
             t_raw = req.tuned_config or latest_best
-            t_cfg = ExternalSearchConfig.model_validate(t_raw) if t_raw else None
+            if ps is not None:
+                b_cfg: ExternalSearchConfig | dict[str, Any] | None = (
+                    ps.sanitize_config(req.baseline_config, hot_only=True)
+                    if req.baseline_config
+                    else None
+                )
+                t_cfg: ExternalSearchConfig | dict[str, Any] | None = (
+                    ps.sanitize_config(t_raw, hot_only=True) if t_raw else None
+                )
+            else:
+                b_cfg = (
+                    ExternalSearchConfig.model_validate(req.baseline_config)
+                    if req.baseline_config
+                    else None
+                )
+                t_cfg = ExternalSearchConfig.model_validate(t_raw) if t_raw else None
             res = adapter.run_live_query(req.query, baseline_cfg=b_cfg, tuned_cfg=t_cfg)
         return res.model_dump(mode="json")
 
@@ -897,6 +928,10 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
                     validate_target_url(str(profile.settings["apply_url"]))
                 if profile.settings.get("health_url"):
                     validate_target_url(str(profile.settings["health_url"]))
+                if profile.settings.get("schema_url"):
+                    validate_target_url(str(profile.settings["schema_url"]))
+                if profile.settings.get("param_space") is not None:
+                    ParamSpace.model_validate(profile.settings["param_space"])
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
