@@ -406,6 +406,7 @@
           <span>落地优化方案与自动应用配置预览</span>
           <button id="copyPatchBtn" class="btn-secondary btn-sm">复制配置 / 补丁</button>
         </h2>
+        <div id="dualTrackContainer" style="margin-bottom:14px;"></div>
         <div class="plan-grid" id="planGrid"></div>
         <pre id="patchCode"></pre>
       </section>
@@ -461,6 +462,14 @@
         <div class="form-row">
           <label>Apply Webhook URL（可选，审批通过后自动 POST 新配置热生效）</label>
           <input id="newApplyUrl" type="text" placeholder="http://127.0.0.1:9000/rag/config" />
+        </div>
+        <div class="form-row">
+          <label>Schema URL (GET /rag/schema，可选动态拉取参数空间)</label>
+          <input id="newSchemaUrl" type="text" placeholder="http://127.0.0.1:9000/rag/schema" />
+        </div>
+        <div class="form-row">
+          <label>自定义参数空间 JSON (param_space，可选)</label>
+          <textarea id="newParamSpaceJson" rows="4" style="width:100%;font-family:ui-monospace,Consolas,monospace;font-size:0.8rem;" placeholder='{"params":[{"name":"top_k","type":"int","default":3,"min_value":1,"max_value":10,"domain":"retrieval"}]}'></textarea>
         </div>
       </div>
       <div id="sqliteFields" class="hidden">
@@ -1128,11 +1137,52 @@
         marginCard.classList.add("hidden");
       }
 
-      // Optional Optimization Plan & Patch
+      // Optional Optimization Plan, Dual-Track Separation & Patch
       const planCard = document.getElementById("planCard");
-      if (extras.optimization_plan && extras.optimization_plan.length > 0) {
+      const dualBox = document.getElementById("dualTrackContainer");
+      const hasPlan = extras.optimization_plan && extras.optimization_plan.length > 0;
+      const hotTrack = extras.hot_apply_track;
+      const adviceTrack = extras.engineering_advice_track;
+      if (hasPlan || hotTrack || (adviceTrack && adviceTrack.length > 0)) {
         planCard.classList.remove("hidden");
-        document.getElementById("planGrid").innerHTML = extras.optimization_plan.map((item) => `
+        if (hotTrack || Array.isArray(adviceTrack)) {
+          const hotDiffsHtml = hotTrack && (hotTrack.param_diffs || []).length > 0
+            ? hotTrack.param_diffs.map((p) => `<div class="pill"><strong>${esc(p.param)}</strong>: ${esc(p.baseline)} → <span class="pos">${esc(p.best)}</span></div>`).join("")
+            : `<div class="pill">无热参数变更</div>`;
+          const hotSection = hotTrack ? `
+            <div class="plan-card" style="border-left-color:var(--green);">
+              <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px;">
+                <span class="badge ${hotTrack.ready_to_apply ? "ok" : "warn"}">${hotTrack.ready_to_apply ? "READY TO APPLY" : "HOLD / NO DIFF"}</span>
+                <span class="badge ${hotTrack.schema_driven ? "purple" : "info"}">${hotTrack.schema_driven ? "SCHEMA-DRIVEN" : "STANDARD"}</span>
+              </div>
+              <h3>Track 1: 可直接热生效参数（Hot-Apply Track）</h3>
+              <p><strong>落盘目标:</strong> <code>${esc(hotTrack.apply_destination || "-")}</code></p>
+              <p><strong>热参数范围 (${(hotTrack.param_names || []).length}):</strong> <code>${esc((hotTrack.param_names || []).join(", "))}</code></p>
+              <div class="pill-row">${hotDiffsHtml}</div>
+            </div>
+          ` : "";
+          const adviceItems = Array.isArray(adviceTrack) ? adviceTrack : [];
+          const adviceSection = `
+            <div class="plan-card" style="border-left-color:var(--amber);">
+              <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px;">
+                <span class="badge ${adviceItems.length ? "warn" : "ok"}">${adviceItems.length} 项结构建议</span>
+              </div>
+              <h3>Track 2: 代码与索引工程建议（Engineering Advice Track）</h3>
+              ${adviceItems.length ? adviceItems.map((adv) => `
+                <div style="border-top:1px solid var(--border);padding-top:8px;margin-top:8px;">
+                  <div><span class="badge ${adv.priority === "P0" ? "err" : "warn"}">${esc(adv.priority)} · ${esc(adv.category)}</span> <strong>${esc(adv.title)}</strong></div>
+                  <p style="margin-top:4px;"><strong>证据:</strong> ${esc(adv.evidence)}</p>
+                  <p><strong>工程建议:</strong> ${esc(adv.recommendation)}</p>
+                </div>
+              `).join("") : `<p style="color:var(--green);">当前无阻塞性的代码/索引工程改造项，可直接通过 Track 1 热生效。</p>`}
+            </div>
+          `;
+          dualBox.innerHTML = `<div class="plan-grid">${hotSection}${adviceSection}</div>`;
+        } else {
+          dualBox.innerHTML = "";
+        }
+
+        document.getElementById("planGrid").innerHTML = (extras.optimization_plan || []).map((item) => `
           <div class="plan-card ${esc(item.priority)}">
             <span class="badge ${item.priority === "P0" ? "err" : "warn"}">${esc(item.priority)} · ${esc(item.failure_category)}</span>
             <h3>${esc(item.title)}</h3>
@@ -1143,6 +1193,7 @@
         `).join("");
         document.getElementById("patchCode").textContent = extras.config_patch || "";
       } else {
+        dualBox.innerHTML = "";
         planCard.classList.add("hidden");
       }
 
@@ -1398,6 +1449,17 @@
         settings.query_url = document.getElementById("newQueryUrl").value.trim();
         const apply_url = document.getElementById("newApplyUrl").value.trim();
         if (apply_url) settings.apply_url = apply_url;
+        const schema_url = document.getElementById("newSchemaUrl").value.trim();
+        if (schema_url) settings.schema_url = schema_url;
+        const psRaw = document.getElementById("newParamSpaceJson").value.trim();
+        if (psRaw) {
+          try {
+            settings.param_space = JSON.parse(psRaw);
+          } catch (e) {
+            alert(`param_space JSON 格式无效: ${e.message}`);
+            return;
+          }
+        }
       } else {
         settings.db_path = document.getElementById("newDbPath").value.trim();
         settings.embedding_base_url = document.getElementById("newEmbUrl").value.trim();

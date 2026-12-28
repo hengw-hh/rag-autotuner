@@ -42,6 +42,7 @@ The workflow enforces four structural boundaries.
 - Bounded loops and budget circuit breaker. Each specialist stops after at most 2 tool steps. The outer loop stops after at most 3 rounds, after 1 consecutive round with composite score gain below `0.005`, or immediately when an optional hard `max_budget_usd` / `max_total_tokens` cap is reached.
 - Evaluation rigor and generalization guard. Every evaluation computes binary-relevance `NDCG@K` alongside Recall@K, MRR, Faithfulness, and Abstain Accuracy. Reports include deterministic paired bootstrap 95% confidence intervals, two-sided sign-flip p-values, and W/L/T counts (`dev_significance`) plus a Dev-vs-Holdout overfitting diagnostic (`generalization_check`) flagging `overfit_warning` whenever Dev gains fail to transfer to blind Holdout.
 - Hybrid fusion search space (`weighted` and `rrf`). `RAGConfig` supports both linear weighted score fusion (`fusion_strategy="weighted"`) and scale-invariant Reciprocal Rank Fusion (`fusion_strategy="rrf"`, `rrf_k` in `10..200`, normalized to `[0.0, 1.0]`). `retrieval_specialist` owns `fusion_strategy` and `rrf_k`, and `budget_arbitrator` probes deduplicated RRF candidates alongside weighted configs.
+- Schema-driven dynamic `param_space` and dual-track reporting. External `http_rag` targets can declare an arbitrary custom parameter space either inline (`settings.param_space`) or via a dynamic `GET` schema endpoint (`settings.schema_url`), supporting `int`, `float`, `bool`, and `enum` specs, `min_value`/`max_value`/`step` bounds, `sum_constraints`, domain ownership (`retrieval` / `grounding` / `general`), and `hot_applicable` flags. Every external target report separates **Track 1: `hot_apply_track`** (query-time parameters safe to hot-apply directly via webhook or config file) from **Track 2: `engineering_advice_track`** (non-hot parameters such as `chunk_size`, missing entity dedup / FTS rescue capabilities, and search P95 latency bottlenecks `>= 100 ms`).
 - Production resilience. `ModelClients` enforces explicit timeouts (`OPENAI_TIMEOUT_SEC`) and `tenacity` exponential backoff retries (`API_MAX_RETRIES`) on transient 429, 5xx, timeout, and connection errors while failing fast on 400/401/403/404. `EvaluationRunner` executes samples concurrently under `asyncio.Semaphore(EVAL_CONCURRENCY)`. `RunStore` persists run metadata, reports, usage snapshots, and HITL status in SQLite alongside `SqliteSaver` so pending approvals survive server restarts.
 - Enterprise security & persistent audit trail. `src/api/security.py` validates external `http_rag` target URLs against SSRF (blocking non-HTTP schemes, cloud metadata endpoints such as `169.254.169.254` and `metadata.google.internal`, link-local/unspecified ranges, and optionally loopback/RFC1918 private ranges when `ALLOW_LOCAL_TARGET_URLS=false`). Mutating API routes (`POST /targets`, `DELETE /targets/{target_id}`, `POST /runs`, `POST /runs/{thread_id}/approve`) support optional `API_AUTH_TOKEN` enforcement via `Authorization: Bearer <token>` or `X-API-Key`. Webhook applies support HMAC-SHA256 signing (`X-AutoTuner-Timestamp` and `X-AutoTuner-Signature: sha256=<hex>`) using per-target `webhook_secret` or `WEBHOOK_SIGNING_SECRET`. All target registrations/deletions and HITL approvals/rejections are recorded in SQLite (`autotuner_audit_logs`) and exposed via `GET /audit-logs`.
 
@@ -145,7 +146,7 @@ Expected response:
 }
 ```
 
-Optionally expose `apply_url` to receive `{target_id, thread_id, reviewer, applied_at, config}` over HTTP POST upon approval. When `webhook_secret` (in target settings) or `WEBHOOK_SIGNING_SECRET` is configured, each webhook POST includes `X-AutoTuner-Timestamp` and `X-AutoTuner-Signature: sha256=<hmac-sha256(f"{ts}.".encode() + raw_body)>` over the exact serialized request body. Register the target with `POST /targets`:
+Optionally expose `apply_url` to receive `{target_id, thread_id, reviewer, applied_at, config}` over HTTP POST upon approval, and optionally declare a custom parameter space via `schema_url` (`GET /rag/schema` returning `{"params": [...], "sum_constraints": [...]}` or `{"param_space": {...}}`) or inline `param_space` in `settings` so AutoTuner tunes arbitrary target-specific hot parameters while routing `hot_applicable: false` parameters (like `chunk_size`) to `engineering_advice_track`. When `webhook_secret` (in target settings) or `WEBHOOK_SIGNING_SECRET` is configured, each webhook POST includes `X-AutoTuner-Timestamp` and `X-AutoTuner-Signature: sha256=<hmac-sha256(f"{ts}.".encode() + raw_body)>` over the exact serialized request body. Register the target with `POST /targets`:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/targets \
@@ -157,6 +158,7 @@ curl -X POST http://127.0.0.1:8000/targets \
     "settings": {
       "query_url": "http://127.0.0.1:9000/rag/query",
       "apply_url": "http://127.0.0.1:9000/rag/config",
+      "schema_url": "http://127.0.0.1:9000/rag/schema",
       "health_url": "http://127.0.0.1:9000/health",
       "dataset_path": "/path/to/eval.jsonl"
     }
@@ -240,9 +242,9 @@ src/schemas/             # Pydantic v2 config (incl. fusion_strategy & rrf_k), e
 src/rag_engine/          # clients.py (tenacity retry/timeout), usage.py (billing & budget cap), indexer.py, pipeline.py
 src/evaluator/           # metrics.py (Recall/MRR/NDCG@K), statistics.py (bootstrap CI & overfit guard), judge.py, scorer.py, runner.py
 src/graph/               # state.py, tools.py, subgraphs/, arbitrator.py, nodes.py, workflow.py
-src/targets/             # Pluggable BuiltIn, SqliteHybrid, HttpRag adapters, registry, external workflow
+src/targets/             # Pluggable BuiltIn, SqliteHybrid, HttpRag adapters, dynamic ParamSpace, registry, external workflow
 src/reporter/            # JSON and Markdown report renderer with statistical rigor and multi-agent trace
 src/api/                 # main.py (FastAPI SSE, HITL, /runs/compare, /audit-logs), security.py (SSRF/HMAC/auth), run_store.py (SQLite runs & audit logs)
-web/index.html           # Zero-build single-file dashboard with rigor badges, history recovery, cross-run diff, and audit trail
-tests/                   # 66 offline deterministic tests across 13 test modules
+web/index.html           # Zero-build single-file dashboard with dual-track reports, schema registration, rigor badges, history recovery, cross-run diff, and audit trail
+tests/                   # 71 offline deterministic tests across 14 test modules
 ```
