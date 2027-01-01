@@ -13,6 +13,7 @@ from src.schemas.report import (
     ArbitrationTraceEntry,
     BadCaseComparison,
     ComparisonReport,
+    HoldoutProvenance,
     ParamDiff,
     RoundSummary,
     SpecialistTraceEntry,
@@ -41,6 +42,7 @@ def build_comparison_report(
     stop_reason: str = "",
     approval_status: str = "pending",
     usage_summary: dict[str, object] | None = None,
+    holdout_provenance: HoldoutProvenance | None = None,
 ) -> ComparisonReport:
     """Assemble the strongly-typed ComparisonReport model."""
     base_dict = baseline_config.normalized_dict()
@@ -118,6 +120,7 @@ def build_comparison_report(
         usage_summary=dict(usage_summary) if usage_summary else None,
         dev_significance=dev_significance,
         generalization_check=generalization_check,
+        holdout_provenance=holdout_provenance,
         approval_status=approval_status,  # type: ignore[arg-type]
         stop_reason=stop_reason,
     )
@@ -167,6 +170,24 @@ def render_markdown_report(report: ComparisonReport) -> str:
             f"Holdout=`{report.best_holdout_metrics.guardrail_violated}`",
         ]
     )
+
+    if report.holdout_provenance is not None:
+        hp = report.holdout_provenance
+        lines.extend(
+            [
+                "",
+                "### 盲测来源与考官溯源",
+                "",
+                f"- **盲测模式**: `{hp.mode}` | **考官模型**: `{hp.examiner_model}`",
+                f"- **题量统计**: `{hp.sample_count}` 题"
+                f"（含不可回答负样本 `{hp.unanswerable_count}` 题）",
+                f"- **题目指纹**: `{hp.fingerprint}` | **生成时间**: `{hp.generated_at}`",
+            ]
+        )
+        if hp.snapshot_path:
+            lines.append(f"- **审计快照**: `{hp.snapshot_path}`")
+        if hp.notes:
+            lines.append(f"- **说明**: {hp.notes}")
 
     if report.dev_significance or report.generalization_check:
         lines.extend(["", "### 统计显著性与泛化校验", ""])

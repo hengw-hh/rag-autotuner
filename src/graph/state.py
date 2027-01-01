@@ -23,6 +23,7 @@ class AutoTunerState(TypedDict, total=False):
     thread_id: str
     dev_dataset_path: str
     holdout_dataset_path: str
+    holdout_mode: str
     output_config_path: str
     report_dir: str
     max_rounds: int
@@ -59,6 +60,7 @@ class AutoTunerState(TypedDict, total=False):
     # Final blind Holdout evaluation (populated ONLY by eval_holdout after tuning ends)
     baseline_holdout_metrics: dict[str, Any] | None
     best_holdout_metrics: dict[str, Any] | None
+    holdout_provenance: dict[str, Any] | None
 
     # Report & HITL approval
     report_json_path: str | None

@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from langgraph.types import Send, interrupt
 
+from src.evaluator.holdout_generator import (
+    compute_holdout_fingerprint,
+    generate_adversarial_holdout,
+    generate_corpus_holdout,
+    load_markdown_corpus,
+)
 from src.evaluator.runner import EvaluationRunner, load_eval_samples
 from src.graph.arbitrator import arbitrate_proposals
 from src.graph.subgraphs.grounding_specialist import (
@@ -22,6 +30,7 @@ from src.schemas.multi_agent import BadCaseSummary, SpecialistProposal
 from src.schemas.report import (
     ArbitrationTraceEntry,
     ComparisonReport,
+    HoldoutProvenance,
     RoundSummary,
     SpecialistTraceEntry,
 )
@@ -353,8 +362,48 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
         return "triage_bad_cases"
 
     def eval_holdout(state: dict[str, Any]) -> dict[str, Any]:
-        """Final blind Holdout evaluation — the ONLY stage permitted to read holdout.jsonl."""
-        holdout_samples = load_eval_samples(state["holdout_dataset_path"])
+        """Final blind Holdout evaluation — the ONLY stage permitted to read/generate Holdout."""
+        mode = str(state.get("holdout_mode", "user_provided"))
+        report_dir = Path(state.get("report_dir", "reports"))
+        snapshot_path = report_dir / f"{state['thread_id']}.holdout.jsonl"
+        seed = (
+            int(hashlib.sha256(str(state["thread_id"]).encode("utf-8")).hexdigest()[:8], 16)
+            % (2**31)
+        )
+
+        if mode == "llm_corpus":
+            corpus = load_markdown_corpus(eval_runner.pipeline.index_store.docs_dir)
+            dev_samples = load_eval_samples(state["dev_dataset_path"])
+            holdout_samples, provenance = generate_corpus_holdout(
+                corpus,
+                dev_queries={s.query for s in dev_samples},
+                clients=eval_runner.pipeline.clients,
+                target_count=12,
+                seed=seed,
+                snapshot_path=snapshot_path,
+            )
+        elif mode == "llm_adversarial":
+            dev_samples = load_eval_samples(state["dev_dataset_path"])
+            holdout_samples, provenance = generate_adversarial_holdout(
+                dev_samples,
+                clients=eval_runner.pipeline.clients,
+                target_count=12,
+                seed=seed,
+                snapshot_path=snapshot_path,
+            )
+        else:
+            holdout_samples = load_eval_samples(state["holdout_dataset_path"])
+            provenance = HoldoutProvenance(
+                mode="user_provided",
+                examiner_model="manual_dataset",
+                sample_count=len(holdout_samples),
+                unanswerable_count=sum(1 for s in holdout_samples if s.is_unanswerable),
+                fingerprint=compute_holdout_fingerprint([s.query for s in holdout_samples]),
+                generated_at=datetime.now(UTC).isoformat(),
+                snapshot_path=str(state["holdout_dataset_path"]),
+                notes="Loaded static user-provided Holdout dataset.",
+            )
+
         baseline_cfg = RAGConfig.model_validate(state["baseline_config"])
         best_cfg = RAGConfig.model_validate(state["best_config"])
 
@@ -367,12 +416,15 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
         return {
             "baseline_holdout_metrics": baseline_res.metrics.model_dump(mode="json"),
             "best_holdout_metrics": best_res.metrics.model_dump(mode="json"),
+            "holdout_provenance": provenance.model_dump(mode="json"),
         }
 
     def generate_report(state: dict[str, Any]) -> dict[str, Any]:
         """Generate JSON & Markdown comparison reports including multi-agent audit trace."""
         tracker = get_active_tracker()
         usage_dict = tracker.summary().model_dump(mode="json") if tracker is not None else None
+        raw_prov = state.get("holdout_provenance")
+        provenance = HoldoutProvenance.model_validate(raw_prov) if raw_prov else None
         report = build_comparison_report(
             thread_id=state["thread_id"],
             baseline_config=RAGConfig.model_validate(state["baseline_config"]),
@@ -399,6 +451,7 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
             stop_reason=str(state.get("stop_reason", "")),
             approval_status="pending",
             usage_summary=usage_dict,
+            holdout_provenance=provenance,
         )
         json_path, md_path = write_report_files(report, Path(state.get("report_dir", "reports")))
         return {

@@ -7,12 +7,15 @@ import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from src.api.security import sign_webhook_payload, validate_target_url
 from src.evaluator.judge import FaithfulnessJudge
+
+if TYPE_CHECKING:
+    from src.evaluator.holdout_generator import CorpusDocument
 from src.rag_engine.clients import (
     ABSTAIN_PREFIX,
     ModelClients,
@@ -62,6 +65,9 @@ class HttpRagTarget(ExternalTargetAdapter):
         )
         self.schema_url = (
             validate_target_url(str(s["schema_url"])).rstrip("/") if s.get("schema_url") else None
+        )
+        self.corpus_url = (
+            validate_target_url(str(s["corpus_url"])).rstrip("/") if s.get("corpus_url") else None
         )
         self._inline_param_space: ParamSpace | None = (
             ParamSpace.model_validate(s["param_space"])
@@ -207,6 +213,7 @@ class HttpRagTarget(ExternalTargetAdapter):
                 "apply_url": self.apply_url,
                 "health_url": self.health_url,
                 "schema_url": self.schema_url,
+                "corpus_url": self.corpus_url,
                 "has_custom_param_space": ps is not None,
                 "hot_param_names": sorted(ps.hot_param_names()) if ps is not None else [],
                 "dataset_path": str(self.dataset_path),
@@ -221,6 +228,47 @@ class HttpRagTarget(ExternalTargetAdapter):
     def load_holdout_samples(self) -> list[ExternalQuerySample]:
         _, holdout = split_stratified_dev_holdout(load_flexible_dataset(self.dataset_path))
         return holdout
+
+    def sample_corpus_docs(self, limit: int = 24) -> list[CorpusDocument]:
+        """Optionally fetch corpus documents from GET corpus_url for Blind Examiner Holdout."""
+        if not self.corpus_url:
+            return []
+        from src.evaluator.holdout_generator import CorpusDocument
+        try:
+            resp = self._request("GET", self.corpus_url)
+            if resp.status_code >= 400:
+                return []
+            data = resp.json()
+            if isinstance(data, dict):
+                raw_docs = data.get("documents", data.get("docs", []))
+            elif isinstance(data, list):
+                raw_docs = data
+            else:
+                return []
+            if not isinstance(raw_docs, list):
+                return []
+            docs: list[CorpusDocument] = []
+            max_items = max(1, int(limit))
+            for idx, item in enumerate(raw_docs):
+                if len(docs) >= max_items:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                content = str(item.get("content", item.get("text", ""))).strip()
+                if not content:
+                    continue
+                doc_id = str(item.get("doc_id") or item.get("id") or f"doc-{idx + 1}").strip()
+                docs.append(
+                    CorpusDocument(
+                        doc_id=doc_id,
+                        title=str(item.get("title", "")).strip() or doc_id,
+                        content=content,
+                        doc_type=str(item.get("doc_type", "doc")).strip() or "doc",
+                    )
+                )
+            return docs
+        except Exception:
+            return []
 
     def _call_query(
         self,

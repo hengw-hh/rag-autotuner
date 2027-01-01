@@ -30,7 +30,7 @@ from src.rag_engine.clients import is_mock_mode
 from src.rag_engine.usage import UsageTracker, usage_scope
 from src.reporter.generator import render_markdown_report
 from src.schemas.config import RAGConfig
-from src.schemas.report import ComparisonReport
+from src.schemas.report import ComparisonReport, HoldoutMode
 from src.targets.base import (
     ExternalSearchConfig,
     ExternalTargetAdapter,
@@ -50,6 +50,7 @@ class StartRunRequest(BaseModel):
     target_id: str = BUILTIN_TARGET_ID
     thread_id: str | None = None
     max_rounds: int = Field(default=3, ge=1, le=3)
+    holdout_mode: HoldoutMode = "user_provided"
     max_budget_usd: float | None = Field(default=None, gt=0.0)
     max_total_tokens: int | None = Field(default=None, ge=1)
     baseline_config: dict[str, Any] | None = None
@@ -256,6 +257,7 @@ class RunManager:
                     output_config_path=adapter.output_config_path,
                     report_dir=self.report_dir,
                     max_rounds=req.max_rounds,
+                    holdout_mode=req.holdout_mode,
                 )
             )
         else:
@@ -289,6 +291,7 @@ class RunManager:
                 "target_name": adapter.profile.name,
                 "target_kind": adapter.profile.kind,
                 "report_dir": str(self.report_dir),
+                "holdout_mode": req.holdout_mode,
                 "max_rounds": req.max_rounds,
                 "min_delta": 0.005,
                 "baseline_config": ext_cfg_dict,
@@ -305,6 +308,7 @@ class RunManager:
                 "target_id": adapter.profile.target_id,
                 "target_kind": adapter.profile.kind,
                 "max_rounds": req.max_rounds,
+                "holdout_mode": req.holdout_mode,
                 "status": "running",
             },
         )
@@ -859,6 +863,24 @@ def _render_external_markdown(payload: dict[str, Any]) -> str:
             f"Holdout=`{float(gen.get('holdout_delta', 0.0)):+.4f}`, "
             f"Gap=`{float(gen.get('generalization_gap', 0.0)):+.4f}`"
         )
+    hp = rep.get("holdout_provenance")
+    if isinstance(hp, dict):
+        lines.extend(
+            [
+                "",
+                "## 盲测来源与考官溯源",
+                "",
+                f"- 盲测模式: `{hp.get('mode')}` | 考官模型: `{hp.get('examiner_model')}`",
+                f"- 题量统计: `{hp.get('sample_count', 0)}` 题"
+                f"（含不可回答负样本 `{hp.get('unanswerable_count', 0)}` 题）",
+                f"- 题目指纹: `{hp.get('fingerprint', '')}` | "
+                f"生成时间: `{hp.get('generated_at', '')}`",
+            ]
+        )
+        if hp.get("snapshot_path"):
+            lines.append(f"- 审计快照: `{hp['snapshot_path']}`")
+        if hp.get("notes"):
+            lines.append(f"- 说明: {hp['notes']}")
     lines.extend(["", "## 多 Agent 诊断与仲裁轨迹", ""])
     for trace in rep.get("specialist_traces", []):
         lines.append(
@@ -930,6 +952,8 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
                     validate_target_url(str(profile.settings["health_url"]))
                 if profile.settings.get("schema_url"):
                     validate_target_url(str(profile.settings["schema_url"]))
+                if profile.settings.get("corpus_url"):
+                    validate_target_url(str(profile.settings["corpus_url"]))
                 if profile.settings.get("param_space") is not None:
                     ParamSpace.model_validate(profile.settings["param_space"])
             except ValueError as exc:

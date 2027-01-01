@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import operator
 from datetime import UTC, datetime
@@ -11,10 +12,16 @@ from typing import Annotated, Any, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send, interrupt
 
+from src.evaluator.holdout_generator import (
+    compute_holdout_fingerprint,
+    generate_external_adversarial_holdout,
+    generate_external_corpus_holdout,
+)
 from src.evaluator.statistics import compute_paired_significance, evaluate_generalization
 from src.graph.state import merge_round_experiments
 from src.rag_engine.clients import ModelClients, get_model_clients
 from src.rag_engine.usage import get_active_tracker
+from src.schemas.report import HoldoutProvenance
 from src.targets.base import (
     ExternalEvalMetrics,
     ExternalFailureCategory,
@@ -36,6 +43,7 @@ class ExternalTunerState(TypedDict, total=False):
     target_name: str
     target_kind: str
     report_dir: str
+    holdout_mode: str
     max_rounds: int
     min_delta: float
     current_round: int
@@ -69,6 +77,7 @@ class ExternalTunerState(TypedDict, total=False):
     baseline_holdout_traces: list[dict[str, Any]]
     best_holdout_metrics: dict[str, Any] | None
     best_holdout_traces: list[dict[str, Any]]
+    holdout_provenance: dict[str, Any] | None
 
     report_json_path: str | None
     report_data: dict[str, Any] | None
@@ -1028,8 +1037,66 @@ def build_external_target_workflow(
         return "eval_holdout" if state.get("stop_reason") else "triage_bad_cases"
 
     def eval_holdout(state: ExternalTunerState) -> dict[str, Any]:
-        """ONLY stage permitted to read the target's blind Holdout split."""
-        holdout_samples = adapter.load_holdout_samples()
+        """ONLY stage permitted to read or generate the target's blind Holdout split."""
+        mode = str(state.get("holdout_mode", "user_provided"))
+        report_dir = Path(state.get("report_dir", "reports"))
+        snapshot_path = report_dir / f"{state['thread_id']}.holdout.jsonl"
+        seed = (
+            int(hashlib.sha256(str(state["thread_id"]).encode("utf-8")).hexdigest()[:8], 16)
+            % (2**31)
+        )
+
+        if mode == "llm_corpus":
+            dev_samples = adapter.load_dev_samples()
+            corpus = adapter.sample_corpus_docs(limit=24)
+            if corpus:
+                holdout_samples, provenance = generate_external_corpus_holdout(
+                    corpus,
+                    dev_samples=dev_samples,
+                    clients=resolved_clients,
+                    target_count=12,
+                    seed=seed,
+                    snapshot_path=snapshot_path,
+                )
+            else:
+                holdout_samples, provenance = generate_external_adversarial_holdout(
+                    dev_samples,
+                    clients=resolved_clients,
+                    target_count=12,
+                    seed=seed,
+                    snapshot_path=snapshot_path,
+                )
+                fallback_note = (
+                    "Requested llm_corpus mode, but target returned no corpus documents; "
+                    "fell back to llm_adversarial blind generation."
+                )
+                merged_notes = (
+                    f"{fallback_note} {provenance.notes}".strip()
+                    if provenance.notes
+                    else fallback_note
+                )
+                provenance = provenance.model_copy(update={"notes": merged_notes})
+        elif mode == "llm_adversarial":
+            dev_samples = adapter.load_dev_samples()
+            holdout_samples, provenance = generate_external_adversarial_holdout(
+                dev_samples,
+                clients=resolved_clients,
+                target_count=12,
+                seed=seed,
+                snapshot_path=snapshot_path,
+            )
+        else:
+            holdout_samples = adapter.load_holdout_samples()
+            provenance = HoldoutProvenance(
+                mode="user_provided",
+                examiner_model="manual_dataset",
+                sample_count=len(holdout_samples),
+                unanswerable_count=sum(1 for s in holdout_samples if s.category == "negative"),
+                fingerprint=compute_holdout_fingerprint([s.query for s in holdout_samples]),
+                generated_at=datetime.now(UTC).isoformat(),
+                notes="Loaded static user-provided Holdout split from target dataset.",
+            )
+
         if ps is not None:
             base_cfg: ExternalSearchConfig | dict[str, Any] = ps.sanitize_config(
                 state["baseline_config"], hot_only=True
@@ -1050,6 +1117,7 @@ def build_external_target_workflow(
             "baseline_holdout_traces": [t.model_dump(mode="json") for t in base_traces],
             "best_holdout_metrics": best_m.model_dump(mode="json"),
             "best_holdout_traces": [t.model_dump(mode="json") for t in best_traces],
+            "holdout_provenance": provenance.model_dump(mode="json"),
         }
 
     def generate_report(state: ExternalTunerState) -> dict[str, Any]:
@@ -1345,6 +1413,7 @@ def build_external_target_workflow(
             "usage_summary": usage_dict,
             "dev_significance": dev_significance,
             "generalization_check": generalization_check,
+            "holdout_provenance": state.get("holdout_provenance"),
             "approval_status": "pending",
             "stop_reason": str(state.get("stop_reason", "")),
         }
