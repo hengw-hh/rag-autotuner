@@ -9,6 +9,21 @@ from pydantic import BaseModel, Field
 from src.schemas.config import RAGConfig
 from src.schemas.eval import EvalMetrics, FailureCategory
 
+HoldoutMode = Literal["user_provided", "llm_corpus", "llm_adversarial"]
+
+
+class HoldoutProvenance(BaseModel):
+    """Audit provenance describing how blind Holdout samples were sourced."""
+
+    mode: HoldoutMode
+    examiner_model: str
+    sample_count: int = Field(ge=0)
+    unanswerable_count: int = Field(ge=0)
+    fingerprint: str
+    generated_at: str
+    snapshot_path: str | None = None
+    notes: str = ""
+
 
 class ParamDiff(BaseModel):
     """Single parameter difference between baseline and tuned configuration."""
@@ -119,5 +134,6 @@ class ComparisonReport(BaseModel):
     usage_summary: dict[str, Any] | None = None
     dev_significance: PairedSignificanceReport | None = None
     generalization_check: GeneralizationCheck | None = None
+    holdout_provenance: HoldoutProvenance | None = None
     approval_status: Literal["pending", "approved", "rejected"] = "pending"
     stop_reason: str = ""

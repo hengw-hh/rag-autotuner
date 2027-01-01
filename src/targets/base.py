@@ -9,11 +9,14 @@ import re
 from abc import ABC, abstractmethod
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.targets.param_space import ParamSpace
+
+if TYPE_CHECKING:
+    from src.evaluator.holdout_generator import CorpusDocument
 
 TargetKind = Literal["builtin_qdrant", "sqlite_hybrid", "http_rag"]
 
@@ -324,6 +327,10 @@ class ExternalTargetAdapter(ABC):
     def param_space(self) -> ParamSpace | None:
         """Return an optional dynamic ParamSpace schema for this target."""
         return None
+
+    def sample_corpus_docs(self, limit: int = 24) -> list[CorpusDocument]:
+        """Optionally return corpus documents for Blind Examiner Holdout generation."""
+        return []
 
     @abstractmethod
     def inspect(self) -> TargetHealth:

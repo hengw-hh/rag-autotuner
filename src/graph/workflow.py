@@ -14,6 +14,7 @@ from src.evaluator.runner import EvaluationRunner
 from src.graph.nodes import HARD_MAX_ROUNDS, make_workflow_nodes
 from src.graph.state import AutoTunerState
 from src.schemas.config import RAGConfig
+from src.schemas.report import HoldoutMode
 
 DEFAULT_CHECKPOINT_DB = Path(os.getenv("CHECKPOINT_DB_PATH", "data/checkpoints.sqlite"))
 
@@ -110,6 +111,7 @@ def build_initial_state(
     report_dir: str | Path = "reports",
     max_rounds: int = HARD_MAX_ROUNDS,
     min_delta: float = 0.005,
+    holdout_mode: HoldoutMode = "user_provided",
 ) -> AutoTunerState:
     """Construct validated initial AutoTunerState for a workflow run."""
     cfg = baseline_config or RAGConfig.from_yaml(Path("configs/baseline.yaml"))
@@ -117,6 +119,7 @@ def build_initial_state(
         thread_id=thread_id,
         dev_dataset_path=str(dev_dataset_path),
         holdout_dataset_path=str(holdout_dataset_path),
+        holdout_mode=holdout_mode,
         output_config_path=str(output_config_path),
         report_dir=str(report_dir),
         max_rounds=min(HARD_MAX_ROUNDS, max(1, max_rounds)),

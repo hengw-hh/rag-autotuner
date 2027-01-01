@@ -31,6 +31,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--baseline", default="configs/baseline.yaml")
     parser.add_argument("--dev-set", default="data/eval_sets/dev.jsonl")
     parser.add_argument("--holdout-set", default="data/eval_sets/holdout.jsonl")
+    parser.add_argument(
+        "--holdout-mode",
+        choices=["user_provided", "llm_corpus", "llm_adversarial"],
+        default="user_provided",
+    )
     parser.add_argument("--output", default="configs/tuned.yaml")
     parser.add_argument("--report-dir", default="reports")
     parser.add_argument("--checkpoint-db", default="data/checkpoints.sqlite")
@@ -53,6 +58,7 @@ def main() -> int:
         baseline_config=baseline_cfg,
         dev_dataset_path=args.dev_set,
         holdout_dataset_path=args.holdout_set,
+        holdout_mode=args.holdout_mode,
         output_config_path=args.output,
         report_dir=args.report_dir,
         max_rounds=args.max_rounds,

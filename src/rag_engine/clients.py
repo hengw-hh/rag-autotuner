@@ -304,6 +304,7 @@ class ModelClients:
         self.openai_base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
         self.openai_api_key = os.getenv("OPENAI_API_KEY", "")
         self.llm_model = os.getenv("LLM_MODEL", "gpt-4o-mini")
+        self.examiner_llm_model = os.getenv("EXAMINER_LLM_MODEL", "").strip() or self.llm_model
         self.embedding_model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
         self.rerank_base_url = os.getenv("RERANK_BASE_URL", self.openai_base_url)
         self.rerank_api_key = os.getenv("RERANK_API_KEY", self.openai_api_key)
@@ -742,6 +743,47 @@ class ModelClients:
         parsed = json.loads(raw)
         if not isinstance(parsed, dict):
             raise ValueError("Expected JSON object from structured_chat")
+        return parsed
+
+    def examiner_structured_chat(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+        """JSON-mode LLM call for independent Blind Examiner Holdout generation."""
+        est_prompt = estimate_tokens(system_prompt) + estimate_tokens(user_prompt)
+        if self.mock_mode:
+            record_usage(
+                "holdout_examiner",
+                calls=1,
+                prompt_tokens=est_prompt,
+                completion_tokens=64,
+                is_local=True,
+            )
+            return {}
+        client = self._get_sync_openai()
+        resp = self._run_with_retry(
+            lambda: client.chat.completions.create(
+                model=self.examiner_llm_model,
+                temperature=0.0,
+                response_format={"type": "json_object"},
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            )
+        )
+        raw = (resp.choices[0].message.content or "{}").strip()
+        usage = resp.usage
+        record_usage(
+            "holdout_examiner",
+            calls=1,
+            prompt_tokens=usage.prompt_tokens if usage else est_prompt,
+            completion_tokens=usage.completion_tokens if usage else estimate_tokens(raw),
+            is_local=self._is_local_url(self.openai_base_url),
+        )
+        if raw.startswith("```"):
+            lines = [ln for ln in raw.splitlines() if not ln.strip().startswith("```")]
+            raw = "\n".join(lines).strip()
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("Expected JSON object from examiner_structured_chat")
         return parsed
 
 

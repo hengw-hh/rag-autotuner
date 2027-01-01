@@ -19,6 +19,7 @@ UsageCategory = Literal[
     "embedding",
     "rerank",
     "external_http_query",
+    "holdout_examiner",
 ]
 
 CATEGORY_LABELS: dict[str, str] = {
@@ -29,6 +30,7 @@ CATEGORY_LABELS: dict[str, str] = {
     "embedding": "向量编码 (Embedding)",
     "rerank": "精排重打分 (Rerank)",
     "external_http_query": "外部 HTTP RAG 查询",
+    "holdout_examiner": "盲测考官出题 (Examiner LLM)",
 }
 
 _ACTIVE_TRACKER: contextvars.ContextVar[UsageTracker | None] = contextvars.ContextVar(

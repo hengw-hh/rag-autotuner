@@ -217,6 +217,11 @@
           <option value="2">2 Rounds</option>
           <option value="3" selected>3 Rounds</option>
         </select>
+        <select id="holdoutMode" title="盲测 Holdout 出题来源（仅在调优结束后触发）">
+          <option value="llm_corpus" selected>LLM 语料独立盲测</option>
+          <option value="llm_adversarial">LLM 对抗盲测</option>
+          <option value="user_provided">人工盲测集</option>
+        </select>
         <input id="maxBudgetUsd" type="number" step="0.01" min="0.01" placeholder="预算上限 $" title="可选：单次运行参考成本硬上限（USD），触发后提前收敛至盲测与报告" style="width:112px;" />
         <input id="maxTotalTokens" type="number" step="1000" min="1000" placeholder="Token 上限" title="可选：单次运行总 Token 硬上限，触发后提前收敛至盲测与报告" style="width:124px;" />
         <button id="startBtn" class="btn-primary">启动自动调优</button>
@@ -343,7 +348,10 @@
       <section class="card">
         <h2>
           <span>Baseline vs Best 实测对比（Dev &amp; Blind Holdout）</span>
-          <span id="guardrailBadge" class="badge ok">Guardrail: PASS</span>
+          <div class="controls">
+            <span id="holdoutProvenanceBadge" class="badge purple hidden"></span>
+            <span id="guardrailBadge" class="badge ok">Guardrail: PASS</span>
+          </div>
         </h2>
         <div class="kpi-grid" id="kpiGrid"></div>
         <div id="rigorBar" class="rigor-bar hidden"></div>
@@ -466,6 +474,10 @@
         <div class="form-row">
           <label>Schema URL (GET /rag/schema，可选动态拉取参数空间)</label>
           <input id="newSchemaUrl" type="text" placeholder="http://127.0.0.1:9000/rag/schema" />
+        </div>
+        <div class="form-row">
+          <label>Corpus URL (GET /rag/corpus，可选用于 LLM 语料独立盲测出题)</label>
+          <input id="newCorpusUrl" type="text" placeholder="http://127.0.0.1:9000/rag/corpus" />
         </div>
         <div class="form-row">
           <label>自定义参数空间 JSON (param_space，可选)</label>
@@ -646,9 +658,14 @@
       if (activeEventSource) { activeEventSource.close(); activeEventSource = null; }
 
       const maxRounds = parseInt(document.getElementById("maxRounds").value, 10);
+      const holdoutMode = document.getElementById("holdoutMode").value;
       const budgetRaw = document.getElementById("maxBudgetUsd").value.trim();
       const tokensRaw = document.getElementById("maxTotalTokens").value.trim();
-      const reqBody = { target_id: selectedTargetId, max_rounds: maxRounds };
+      const reqBody = {
+        target_id: selectedTargetId,
+        max_rounds: maxRounds,
+        holdout_mode: holdoutMode,
+      };
       if (budgetRaw !== "" && Number(budgetRaw) > 0) reqBody.max_budget_usd = Number(budgetRaw);
       if (tokensRaw !== "" && parseInt(tokensRaw, 10) >= 1) reqBody.max_total_tokens = parseInt(tokensRaw, 10);
 
@@ -943,6 +960,22 @@
       const gb = document.getElementById("guardrailBadge");
       gb.textContent = violated ? "Guardrail: VIOLATED" : "Guardrail: PASS";
       gb.className = `badge ${violated ? "err" : "ok"}`;
+
+      const hp = report.holdout_provenance;
+      const hpb = document.getElementById("holdoutProvenanceBadge");
+      if (hp) {
+        const modeLabels = {
+          llm_corpus: "LLM 语料盲测",
+          llm_adversarial: "LLM 对抗盲测",
+          user_provided: "人工盲测集",
+        };
+        const mLabel = modeLabels[hp.mode] || hp.mode;
+        hpb.textContent = `${mLabel} · ${hp.examiner_model} · ${hp.sample_count} 题 (含 ${hp.unanswerable_count} 拒答)`;
+        hpb.title = `fingerprint=${hp.fingerprint || "-"} ${hp.notes || ""}`.trim();
+        hpb.classList.remove("hidden");
+      } else {
+        hpb.classList.add("hidden");
+      }
 
       const embedInfo = dt.embed_p95_ms ? ` · Embed P95: ${Number(dt.embed_p95_ms).toFixed(1)} ms` : "";
       document.getElementById("kpiGrid").innerHTML = `
@@ -1451,6 +1484,8 @@
         if (apply_url) settings.apply_url = apply_url;
         const schema_url = document.getElementById("newSchemaUrl").value.trim();
         if (schema_url) settings.schema_url = schema_url;
+        const corpus_url = document.getElementById("newCorpusUrl").value.trim();
+        if (corpus_url) settings.corpus_url = corpus_url;
         const psRaw = document.getElementById("newParamSpaceJson").value.trim();
         if (psRaw) {
           try {

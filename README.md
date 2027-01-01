@@ -36,7 +36,7 @@ All LLM, embedding, and rerank calls live in `src/rag_engine/clients.py` behind 
 
 The workflow enforces four structural boundaries.
 
-- Holdout isolation. Only `eval_holdout` may read Holdout samples. `scripts/verify.sh` scans `src/graph/tools.py`, `src/graph/arbitrator.py`, `src/graph/subgraphs/`, and protected functions in `src/graph/nodes.py` via Python AST on every verification run.
+- Holdout isolation and independent Blind Examiner sourcing. Only `eval_holdout` may read or generate Holdout samples after all tuning rounds finish. `scripts/verify.sh` scans `src/graph/tools.py`, `src/graph/arbitrator.py`, `src/graph/subgraphs/`, and protected functions in `src/graph/nodes.py` via Python AST on every verification run. Three Holdout modes are supported via `holdout_mode` (`POST /runs`, `--holdout-mode` in CLI, or dashboard selector): `llm_corpus` (corpus-grounded blind exam from local markdown docs, read-only SQLite `documents`, or optional SSRF-guarded `corpus_url` on `http_rag` targets, falling back to `llm_adversarial` when no corpus is exposed), `llm_adversarial` (black-box adversarial reformulations and synthesized hard-negative unanswerable queries requiring no corpus access), and `user_provided` (static golden `holdout.jsonl`). Set `EXAMINER_LLM_MODEL` to run an independent examiner model decoupled from `LLM_MODEL`; generated exams are persisted to `reports/{thread_id}.holdout.jsonl` with SHA-256 provenance (`holdout_provenance`) in JSON and Markdown reports.
 - Private specialist state. `SpecialistState` passes at most 8 compact `BadCaseSummary` records from one failure domain and excludes parent history and Holdout paths.
 - Partitioned read-only tools. `retrieval_specialist` can call only `inspect_doc_chunks` and `inspect_retrieval_scores`. `grounding_specialist` can call only `inspect_rerank_distribution` and `inspect_answer_grounding`.
 - Bounded loops and budget circuit breaker. Each specialist stops after at most 2 tool steps. The outer loop stops after at most 3 rounds, after 1 consecutive round with composite score gain below `0.005`, or immediately when an optional hard `max_budget_usd` / `max_total_tokens` cap is reached.
@@ -68,7 +68,7 @@ uv run python scripts/seed_data.py
 bash scripts/verify.sh
 ```
 
-4. Run one end-to-end CLI tuning cycle and auto-approve `configs/tuned.yaml` (optionally pass `--max-budget-usd` or `--max-total-tokens` to enforce a hard runtime cap).
+4. Run one end-to-end CLI tuning cycle and auto-approve `configs/tuned.yaml` (optionally pass `--holdout-mode {user_provided,llm_corpus,llm_adversarial}`, `--max-budget-usd`, or `--max-total-tokens`).
 
 ```bash
 MOCK_MODE=true uv run python scripts/run_cli.py --auto-approve --thread-id demo-cli-001
@@ -99,7 +99,7 @@ docker run --rm -p 8000:8000 -e MOCK_MODE=true rag-autotuner
 
 Pass `--env-file .env -e MOCK_MODE=false` to run the container against live OpenAI-compatible or Ollama endpoints.
 
-To enable real OpenAI-compatible or local Ollama models, copy `.env.example` to `.env`, set `MOCK_MODE=false`, and configure `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `LLM_MODEL`, `EMBEDDING_MODEL`, `RERANK_BASE_URL`, `RERANK_API_KEY`, and `RERANK_MODEL`. Optionally configure `API_AUTH_TOKEN`, `ALLOW_LOCAL_TARGET_URLS`, and `WEBHOOK_SIGNING_SECRET` for production API auth, SSRF lockdown, and signed apply webhooks.
+To enable real OpenAI-compatible or local Ollama models, copy `.env.example` to `.env`, set `MOCK_MODE=false`, and configure `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `LLM_MODEL`, optional `EXAMINER_LLM_MODEL` (defaults to `LLM_MODEL`), `EMBEDDING_MODEL`, `RERANK_BASE_URL`, `RERANK_API_KEY`, and `RERANK_MODEL`. Optionally configure `API_AUTH_TOKEN`, `ALLOW_LOCAL_TARGET_URLS`, and `WEBHOOK_SIGNING_SECRET` for production API auth, SSRF lockdown, and signed apply webhooks.
 
 ## Plugging in an external RAG target
 
@@ -146,7 +146,7 @@ Expected response:
 }
 ```
 
-Optionally expose `apply_url` to receive `{target_id, thread_id, reviewer, applied_at, config}` over HTTP POST upon approval, and optionally declare a custom parameter space via `schema_url` (`GET /rag/schema` returning `{"params": [...], "sum_constraints": [...]}` or `{"param_space": {...}}`) or inline `param_space` in `settings` so AutoTuner tunes arbitrary target-specific hot parameters while routing `hot_applicable: false` parameters (like `chunk_size`) to `engineering_advice_track`. When `webhook_secret` (in target settings) or `WEBHOOK_SIGNING_SECRET` is configured, each webhook POST includes `X-AutoTuner-Timestamp` and `X-AutoTuner-Signature: sha256=<hmac-sha256(f"{ts}.".encode() + raw_body)>` over the exact serialized request body. Register the target with `POST /targets`:
+Optionally expose `apply_url` to receive `{target_id, thread_id, reviewer, applied_at, config}` over HTTP POST upon approval, optionally expose `corpus_url` (`GET /rag/corpus` returning `{"documents": [{"doc_id", "title", "content"}]}` — validated by the SSRF URL guard) to enable corpus-grounded `llm_corpus` Blind Examiner Holdout generation, and optionally declare a custom parameter space via `schema_url` (`GET /rag/schema` returning `{"params": [...], "sum_constraints": [...]}` or `{"param_space": {...}}`) or inline `param_space` in `settings` so AutoTuner tunes arbitrary target-specific hot parameters while routing `hot_applicable: false` parameters (like `chunk_size`) to `engineering_advice_track`. When `webhook_secret` (in target settings) or `WEBHOOK_SIGNING_SECRET` is configured, each webhook POST includes `X-AutoTuner-Timestamp` and `X-AutoTuner-Signature: sha256=<hmac-sha256(f"{ts}.".encode() + raw_body)>` over the exact serialized request body. Register the target with `POST /targets`:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/targets \
@@ -159,6 +159,7 @@ curl -X POST http://127.0.0.1:8000/targets \
       "query_url": "http://127.0.0.1:9000/rag/query",
       "apply_url": "http://127.0.0.1:9000/rag/config",
       "schema_url": "http://127.0.0.1:9000/rag/schema",
+      "corpus_url": "http://127.0.0.1:9000/rag/corpus",
       "health_url": "http://127.0.0.1:9000/health",
       "dataset_path": "/path/to/eval.jsonl"
     }
@@ -187,7 +188,7 @@ Place markdown documents in `data/docs/*.md`, place evaluation sets in `data/eva
 | `GET /targets/{target_id}/health` | Inspects corpus counts, embedding model, and endpoint reachability |
 | `POST /targets/{target_id}/query` | Compares Baseline vs Tuned retrieval live on one query |
 | `GET /runs` | Lists persisted historical and awaiting-approval runs from SQLite (`?limit=50&target_id=...`) |
-| `POST /runs` | Starts a LangGraph multi-agent run for `target_id` (supports optional `max_budget_usd` and `max_total_tokens`) and returns `thread_id` |
+| `POST /runs` | Starts a LangGraph multi-agent run for `target_id` (supports `holdout_mode`: `user_provided` / `llm_corpus` / `llm_adversarial`, plus optional `max_budget_usd` and `max_total_tokens`) and returns `thread_id` |
 | `GET /runs/compare` | Compares two persisted runs (`?base=<id>&cand=<id>`) across Dev/Holdout metric deltas (including NDCG@K), tuned parameter diffs, and token/cost usage deltas |
 | `GET /runs/{thread_id}/stream` | Streams replayable Server-Sent Events (`run_started`, `node_progress`, `awaiting_approval`, `run_error`) |
 | `GET /runs/{thread_id}/report` | Returns the report, extras, and full API/token `usage` billing breakdown as JSON (`?format=json`) or Markdown (`?format=markdown`), recovering across restarts |
@@ -196,7 +197,7 @@ Place markdown documents in `data/docs/*.md`, place evaluation sets in `data/eva
 
 ## API and token usage telemetry
 
-`src/rag_engine/usage.py` attaches a thread-safe `UsageTracker` per `thread_id` via `contextvars`. Every review run automatically records call counts, input/output tokens, token share percentages, and reference USD/CNY estimates across `rag_generation`, `faithfulness_judge`, `multi_agent_reasoning`, `query_rewrite`, `embedding`, `rerank`, and `external_http_query`. Optional `max_budget_usd` and `max_total_tokens` caps (via API request, CLI flags, dashboard inputs, or `.env`) trigger a circuit breaker in `decide_next` to halt further rounds and proceed straight to blind Holdout evaluation and reporting. The breakdown renders directly inside the dashboard card (`本次审查 API 与 Token 消耗账单`) and in Markdown/JSON reports (`reports/{thread_id}.md` and `.json`). In `MOCK_MODE=true` or local Ollama mode, `actual_cost_usd` is reported as `$0.00` alongside reference cloud cost estimates.
+`src/rag_engine/usage.py` attaches a thread-safe `UsageTracker` per `thread_id` via `contextvars`. Every review run automatically records call counts, input/output tokens, token share percentages, and reference USD/CNY estimates across `rag_generation`, `faithfulness_judge`, `multi_agent_reasoning`, `query_rewrite`, `embedding`, `rerank`, `external_http_query`, and `holdout_examiner`. Optional `max_budget_usd` and `max_total_tokens` caps (via API request, CLI flags, dashboard inputs, or `.env`) trigger a circuit breaker in `decide_next` to halt further rounds and proceed straight to blind Holdout evaluation and reporting. The breakdown renders directly inside the dashboard card (`本次审查 API 与 Token 消耗账单`) and in Markdown/JSON reports (`reports/{thread_id}.md` and `.json`). In `MOCK_MODE=true` or local Ollama mode, `actual_cost_usd` is reported as `$0.00` alongside reference cloud cost estimates.
 
 ## Measured benchmarks
 
@@ -240,11 +241,11 @@ scripts/run_cli.py       # CLI runner with SqliteSaver, budget caps, and HITL ap
 scripts/verify.sh        # Ruff, Holdout isolation AST scan, secret/privacy scan, and pytest gate
 src/schemas/             # Pydantic v2 config (incl. fusion_strategy & rrf_k), eval, report, and multi-agent schemas
 src/rag_engine/          # clients.py (tenacity retry/timeout), usage.py (billing & budget cap), indexer.py, pipeline.py
-src/evaluator/           # metrics.py (Recall/MRR/NDCG@K), statistics.py (bootstrap CI & overfit guard), judge.py, scorer.py, runner.py
+src/evaluator/           # metrics.py (Recall/MRR/NDCG@K), statistics.py (bootstrap CI & overfit guard), holdout_generator.py (Blind Examiner), judge.py, scorer.py, runner.py
 src/graph/               # state.py, tools.py, subgraphs/, arbitrator.py, nodes.py, workflow.py
 src/targets/             # Pluggable BuiltIn, SqliteHybrid, HttpRag adapters, dynamic ParamSpace, registry, external workflow
 src/reporter/            # JSON and Markdown report renderer with statistical rigor and multi-agent trace
 src/api/                 # main.py (FastAPI SSE, HITL, /runs/compare, /audit-logs), security.py (SSRF/HMAC/auth), run_store.py (SQLite runs & audit logs)
 web/index.html           # Zero-build single-file dashboard with dual-track reports, schema registration, rigor badges, history recovery, cross-run diff, and audit trail
-tests/                   # 71 offline deterministic tests across 14 test modules
+tests/                   # 77 offline deterministic tests across 15 test modules
 ```

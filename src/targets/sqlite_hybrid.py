@@ -16,11 +16,15 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 import numpy as np
 
 from src.evaluator.judge import FaithfulnessJudge, JudgeItem
+
+if TYPE_CHECKING:
+    from src.evaluator.holdout_generator import CorpusDocument
 from src.rag_engine.clients import (
     ABSTAIN_PREFIX,
     ModelClients,
@@ -490,6 +494,42 @@ class SqliteHybridTarget(ExternalTargetAdapter):
     def load_holdout_samples(self) -> list[ExternalQuerySample]:
         _, holdout = split_stratified_dev_holdout(load_flexible_dataset(self.dataset_path))
         return holdout
+
+    def sample_corpus_docs(self, limit: int = 24) -> list[CorpusDocument]:
+        """Read-only sample of corpus documents for Blind Examiner Holdout generation."""
+        if not self.db_path.exists():
+            return []
+        from src.evaluator.holdout_generator import CorpusDocument
+        conn = self._open_ro()
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, doc_type, title, content
+                FROM documents
+                WHERE namespace = ?
+                ORDER BY rowid
+                LIMIT ?
+                """,
+                (self.namespace, max(1, int(limit))),
+            ).fetchall()
+            docs: list[CorpusDocument] = []
+            for row in rows:
+                content = str(row[3] or "").strip()
+                if not content:
+                    continue
+                docs.append(
+                    CorpusDocument(
+                        doc_id=str(row[0]),
+                        doc_type=str(row[1] or "doc"),
+                        title=str(row[2] or row[0]),
+                        content=content,
+                    )
+                )
+            return docs
+        except Exception:
+            return []
+        finally:
+            conn.close()
 
     def _embed_queries(self, queries: list[str]) -> tuple[list[np.ndarray], list[float]]:
         self._ensure_loaded()
