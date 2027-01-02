@@ -12,13 +12,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from src.api.run_store import RunStore
-from src.api.security import require_api_auth, validate_target_url
+from src.api.security import (
+    is_js_source_patch_allowed,
+    redact_target_profile,
+    require_api_auth,
+    validate_local_path,
+    validate_target_url,
+)
 from src.evaluator.runner import EvaluationRunner
 from src.graph.workflow import (
     DEFAULT_CHECKPOINT_DB,
@@ -77,6 +83,7 @@ class ApprovalRequest(BaseModel):
         default="config_file",
         pattern="^(config_file|patch_source|webhook|auto)$",
     )
+    idempotency_key: str | None = None
 
 
 class LiveQueryRequest(BaseModel):
@@ -148,10 +155,19 @@ class RunManager:
         )
         self._external_workflows: dict[str, Any] = {}
         self._runs: dict[str, RunRecord] = {}
+        self._approval_locks: dict[str, threading.Lock] = {}
         self._latest_best_by_target: dict[str, dict[str, Any]] = (
             self.run_store.get_latest_best_configs()
         )
         self._global_lock = threading.Lock()
+
+    def _get_approval_lock(self, thread_id: str) -> threading.Lock:
+        with self._global_lock:
+            lock = self._approval_locks.get(thread_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._approval_locks[thread_id] = lock
+            return lock
 
     def close(self) -> None:
         """Close SQLite connections owned by this manager."""
@@ -163,7 +179,12 @@ class RunManager:
             except Exception:
                 pass
 
-    def _persist_record(self, record: RunRecord) -> None:
+    def _persist_record(
+        self,
+        record: RunRecord,
+        *,
+        approval_idempotency_key: str | None = None,
+    ) -> None:
         with record.lock:
             usage_snap = record.resolve_usage()
             record.persisted_usage = usage_snap
@@ -183,6 +204,7 @@ class RunManager:
                 "extras": record.report_extras,
                 "best_config": record.best_config,
                 "error": record.error,
+                "approval_idempotency_key": approval_idempotency_key,
             }
         self.run_store.upsert_run(**payload)
 
@@ -578,82 +600,160 @@ class RunManager:
             raise HTTPException(status_code=404, detail=f"Run {thread_id} not found")
         return record
 
-    def approve_run(self, thread_id: str, req: ApprovalRequest) -> dict[str, Any]:
+    def approve_run(
+        self,
+        thread_id: str,
+        req: ApprovalRequest,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        effective_key = (idempotency_key or req.idempotency_key or "").strip() or None
         record = self.get_run(thread_id)
-        config = {"configurable": {"thread_id": thread_id}}
-        snapshot = record.workflow.get_state(config)
-        if "human_approval" not in snapshot.next:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Run {thread_id} is not awaiting approval (status={record.status})",
+        approval_lock = self._get_approval_lock(thread_id)
+
+        with approval_lock:
+            claim_state, existing_row = self.run_store.try_claim_approval(
+                thread_id,
+                idempotency_key=effective_key,
+            )
+            if claim_state == "idempotent_replay" and existing_row is not None:
+                return {
+                    "thread_id": thread_id,
+                    "target_id": str(existing_row["target_id"]),
+                    "status": str(existing_row["status"]),
+                    "approved": str(existing_row["status"]) == "approved",
+                    "published_config_path": existing_row["published_config_path"],
+                    "apply_result": existing_row["apply_result"],
+                    "report": existing_row["report"],
+                    "extras": existing_row["extras"],
+                    "usage": existing_row["usage"] or record.resolve_usage(),
+                    "idempotent_replay": True,
+                }
+            if claim_state != "claimed":
+                cur_status = (
+                    str(existing_row["status"]) if existing_row is not None else record.status
+                )
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Run {thread_id} is not awaiting approval (status={cur_status})",
+                )
+
+            config = {"configurable": {"thread_id": thread_id}}
+            snapshot = record.workflow.get_state(config)
+            if "human_approval" not in snapshot.next:
+                self.run_store.release_approval_claim(thread_id)
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Run {thread_id} is not awaiting approval (status={record.status})",
+                )
+
+            with record.lock:
+                record.status = "approving"
+
+            audit_id = self.run_store.record_audit_event(
+                event_type="run_approval_pending",
+                actor=req.reviewer,
+                thread_id=thread_id,
+                target_id=record.target_id,
+                decision="approving",
+                apply_mode=req.apply_mode,
+                details={
+                    "approved": req.approved,
+                    "comment": req.comment,
+                    "idempotency_key": effective_key,
+                },
             )
 
-        decision_payload = {
-            "approved": req.approved,
-            "reviewer": req.reviewer,
-            "comment": req.comment,
-            "apply_mode": req.apply_mode,
-        }
-        final_state = record.workflow.invoke(Command(resume=decision_payload), config=config)
-
-        new_status = "approved" if req.approved else "rejected"
-        with record.lock:
-            record.status = new_status
-            record.published_config_path = final_state.get("published_config_path")
-            record.apply_result = final_state.get("apply_result")
-            rep_data = final_state.get("report_data") or record.report_data
-            usage_snap = record.resolve_usage()
-            if isinstance(rep_data, dict) and not rep_data.get("usage_summary"):
-                rep_data = {**rep_data, "usage_summary": usage_snap}
-            record.report_data = rep_data
-        self._persist_record(record)
-
-        pub_path = final_state.get("published_config_path")
-        apply_res = final_state.get("apply_result")
-        destination = (
-            str(apply_res.get("destination"))
-            if isinstance(apply_res, dict) and apply_res.get("destination")
-            else (str(pub_path) if pub_path else None)
-        )
-        self.run_store.record_audit_event(
-            event_type="run_approved" if req.approved else "run_rejected",
-            actor=req.reviewer,
-            thread_id=thread_id,
-            target_id=record.target_id,
-            decision=new_status,
-            apply_mode=req.apply_mode,
-            destination=destination,
-            details={
+            decision_payload = {
+                "approved": req.approved,
+                "reviewer": req.reviewer,
                 "comment": req.comment,
-                "published_config_path": pub_path,
-                "apply_result": apply_res,
-            },
-        )
+                "apply_mode": req.apply_mode,
+                "idempotency_key": effective_key or f"{thread_id}:apply",
+            }
+            try:
+                final_state = record.workflow.invoke(
+                    Command(resume=decision_payload), config=config
+                )
+            except Exception as exc:
+                with record.lock:
+                    record.status = "awaiting_approval"
+                    record.error = str(exc)
+                self.run_store.release_approval_claim(thread_id, error=str(exc))
+                self.run_store.update_audit_event(
+                    audit_id,
+                    event_type="run_approval_failed",
+                    decision="failed",
+                    destination=None,
+                    details={
+                        "approved": req.approved,
+                        "comment": req.comment,
+                        "idempotency_key": effective_key,
+                        "error": str(exc),
+                    },
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Approval execution failed: {exc}",
+                ) from exc
 
-        self._append_event(
-            record,
-            "approval_completed",
-            {
+            new_status = "approved" if req.approved else "rejected"
+            with record.lock:
+                record.status = new_status
+                record.error = None
+                record.published_config_path = final_state.get("published_config_path")
+                record.apply_result = final_state.get("apply_result")
+                rep_data = final_state.get("report_data") or record.report_data
+                usage_snap = record.resolve_usage()
+                if isinstance(rep_data, dict) and not rep_data.get("usage_summary"):
+                    rep_data = {**rep_data, "usage_summary": usage_snap}
+                record.report_data = rep_data
+            self._persist_record(record, approval_idempotency_key=effective_key)
+
+            pub_path = final_state.get("published_config_path")
+            apply_res = final_state.get("apply_result")
+            destination = (
+                str(apply_res.get("destination"))
+                if isinstance(apply_res, dict) and apply_res.get("destination")
+                else (str(pub_path) if pub_path else None)
+            )
+            self.run_store.update_audit_event(
+                audit_id,
+                event_type="run_approved" if req.approved else "run_rejected",
+                decision=new_status,
+                destination=destination,
+                details={
+                    "comment": req.comment,
+                    "published_config_path": pub_path,
+                    "apply_result": apply_res,
+                    "idempotency_key": effective_key,
+                },
+            )
+
+            self._append_event(
+                record,
+                "approval_completed",
+                {
+                    "thread_id": thread_id,
+                    "target_id": record.target_id,
+                    "status": new_status,
+                    "approved": req.approved,
+                    "reviewer": req.reviewer,
+                    "published_config_path": final_state.get("published_config_path"),
+                    "apply_result": final_state.get("apply_result"),
+                },
+            )
+            return {
                 "thread_id": thread_id,
                 "target_id": record.target_id,
                 "status": new_status,
                 "approved": req.approved,
-                "reviewer": req.reviewer,
                 "published_config_path": final_state.get("published_config_path"),
                 "apply_result": final_state.get("apply_result"),
-            },
-        )
-        return {
-            "thread_id": thread_id,
-            "target_id": record.target_id,
-            "status": new_status,
-            "approved": req.approved,
-            "published_config_path": final_state.get("published_config_path"),
-            "apply_result": final_state.get("apply_result"),
-            "report": record.report_data,
-            "extras": record.report_extras,
-            "usage": record.resolve_usage(),
-        }
+                "report": record.report_data,
+                "extras": record.report_extras,
+                "usage": record.resolve_usage(),
+            }
 
     def get_report(self, thread_id: str) -> dict[str, Any]:
         record = self.get_run(thread_id)
@@ -931,33 +1031,52 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
         }
 
     # --- Pluggable Target Registry Endpoints ---
-    @app.get("/targets")
+    @app.get("/targets", dependencies=[Depends(require_api_auth)])
     def list_targets() -> dict[str, Any]:
         return {"targets": get_manager().registry.list_with_health()}
 
     @app.post("/targets", dependencies=[Depends(require_api_auth)])
     def register_target(profile: TargetProfile) -> dict[str, Any]:
         mgr = get_manager()
-        if profile.kind == "http_rag":
-            raw_query_url = profile.settings.get("query_url")
-            if not raw_query_url:
-                raise HTTPException(
-                    status_code=400, detail="http_rag target requires settings.query_url"
+        allowed_roots = [Path.cwd().resolve(), mgr.registry.registry_path.parent.resolve()]
+        settings = profile.settings
+        try:
+            for path_field in ("dataset_path", "db_path", "publish_config_path"):
+                if settings.get(path_field):
+                    validate_local_path(
+                        str(settings[path_field]),
+                        field_name=path_field,
+                        allowed_roots=allowed_roots,
+                    )
+            if settings.get("js_source_path"):
+                if not is_js_source_patch_allowed():
+                    raise ValueError(
+                        "Setting js_source_path via API is disabled; "
+                        "set ALLOW_JS_SOURCE_PATCH=true to allow"
+                    )
+                validate_local_path(
+                    str(settings["js_source_path"]),
+                    field_name="js_source_path",
+                    allowed_roots=allowed_roots,
                 )
-            try:
+
+            if profile.kind == "http_rag":
+                raw_query_url = settings.get("query_url")
+                if not raw_query_url:
+                    raise ValueError("http_rag target requires settings.query_url")
                 validate_target_url(str(raw_query_url))
-                if profile.settings.get("apply_url"):
-                    validate_target_url(str(profile.settings["apply_url"]))
-                if profile.settings.get("health_url"):
-                    validate_target_url(str(profile.settings["health_url"]))
-                if profile.settings.get("schema_url"):
-                    validate_target_url(str(profile.settings["schema_url"]))
-                if profile.settings.get("corpus_url"):
-                    validate_target_url(str(profile.settings["corpus_url"]))
-                if profile.settings.get("param_space") is not None:
-                    ParamSpace.model_validate(profile.settings["param_space"])
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                for url_field in ("apply_url", "health_url", "schema_url", "corpus_url"):
+                    if settings.get(url_field):
+                        validate_target_url(str(settings[url_field]))
+                if settings.get("param_space") is not None:
+                    ParamSpace.model_validate(settings["param_space"])
+            elif profile.kind == "sqlite_hybrid":
+                if settings.get("embedding_base_url"):
+                    validate_target_url(str(settings["embedding_base_url"]))
+                elif not settings.get("mock_embed", False):
+                    validate_target_url("http://127.0.0.1:11434/v1")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
             saved = mgr.registry.register_target(profile)
             target_health = mgr.registry.inspect_target(saved.target_id)
@@ -973,7 +1092,7 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
             details={"kind": saved.kind, "name": saved.name},
         )
         return {
-            "profile": saved.model_dump(mode="json"),
+            "profile": redact_target_profile(saved.model_dump(mode="json")),
             "health": target_health.model_dump(mode="json"),
         }
 
@@ -993,14 +1112,14 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
         )
         return {"deleted": target_id}
 
-    @app.get("/targets/{target_id}/health")
+    @app.get("/targets/{target_id}/health", dependencies=[Depends(require_api_auth)])
     def get_target_health(target_id: str) -> dict[str, Any]:
         try:
             return get_manager().registry.inspect_target(target_id).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.post("/targets/{target_id}/query")
+    @app.post("/targets/{target_id}/query", dependencies=[Depends(require_api_auth)])
     def query_target_live(target_id: str, req: LiveQueryRequest) -> dict[str, Any]:
         try:
             return get_manager().run_live_query(target_id, req)
@@ -1012,7 +1131,7 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
             raise HTTPException(status_code=503, detail=f"Live query failed: {exc}") from exc
 
     # --- Unified Auto-Tuning Run & HITL Endpoints ---
-    @app.get("/runs")
+    @app.get("/runs", dependencies=[Depends(require_api_auth)])
     def list_runs(
         limit: int = Query(default=50, ge=1, le=200),
         target_id: str | None = Query(default=None),
@@ -1032,14 +1151,14 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
             report_url=f"/runs/{record.thread_id}/report",
         )
 
-    @app.get("/runs/compare")
+    @app.get("/runs/compare", dependencies=[Depends(require_api_auth)])
     def compare_runs(
         base: str = Query(..., min_length=1),
         cand: str = Query(..., min_length=1),
     ) -> dict[str, Any]:
         return get_manager().compare_runs(base, cand)
 
-    @app.get("/runs/{thread_id}/stream")
+    @app.get("/runs/{thread_id}/stream", dependencies=[Depends(require_api_auth)])
     async def stream_run(thread_id: str) -> StreamingResponse:
         mgr = get_manager()
         mgr.get_run(thread_id)
@@ -1053,7 +1172,7 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
             },
         )
 
-    @app.get("/runs/{thread_id}/report")
+    @app.get("/runs/{thread_id}/report", dependencies=[Depends(require_api_auth)])
     def get_run_report(
         thread_id: str,
         format: str = Query(default="json", pattern="^(json|markdown)$"),
@@ -1067,10 +1186,14 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
         return payload
 
     @app.post("/runs/{thread_id}/approve", dependencies=[Depends(require_api_auth)])
-    def approve_run(thread_id: str, req: ApprovalRequest) -> dict[str, Any]:
-        return get_manager().approve_run(thread_id, req)
+    def approve_run(
+        thread_id: str,
+        req: ApprovalRequest,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, Any]:
+        return get_manager().approve_run(thread_id, req, idempotency_key=idempotency_key)
 
-    @app.get("/audit-logs")
+    @app.get("/audit-logs", dependencies=[Depends(require_api_auth)])
     def list_audit_logs(
         limit: int = Query(default=50, ge=1, le=200),
         thread_id: str | None = Query(default=None),

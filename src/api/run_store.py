@@ -72,10 +72,19 @@ class RunStore:
                     report_json TEXT,
                     extras_json TEXT,
                     best_config_json TEXT,
-                    error TEXT
+                    error TEXT,
+                    approval_idempotency_key TEXT
                 )
                 """
             )
+            existing_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(autotuner_runs)").fetchall()
+            }
+            if "approval_idempotency_key" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE autotuner_runs ADD COLUMN approval_idempotency_key TEXT"
+                )
             self._conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_autotuner_runs_created_at
@@ -130,6 +139,7 @@ class RunStore:
         extras: dict[str, Any] | None = None,
         best_config: dict[str, Any] | None = None,
         error: str | None = None,
+        approval_idempotency_key: str | None = None,
         created_at: str | None = None,
     ) -> None:
         """Insert or update a run row while preserving its original created_at timestamp."""
@@ -155,14 +165,16 @@ class RunStore:
                     baseline_dev_score, best_dev_score,
                     baseline_holdout_score, best_holdout_score,
                     published_config_path, apply_result_json, usage_json,
-                    report_json, extras_json, best_config_json, error
+                    report_json, extras_json, best_config_json, error,
+                    approval_idempotency_key
                 ) VALUES (
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?,
                     ?, ?,
                     ?, ?, ?,
-                    ?, ?, ?, ?
+                    ?, ?, ?, ?,
+                    ?
                 )
                 ON CONFLICT(thread_id) DO UPDATE SET
                     target_id = excluded.target_id,
@@ -197,7 +209,11 @@ class RunStore:
                     best_config_json = COALESCE(
                         excluded.best_config_json, autotuner_runs.best_config_json
                     ),
-                    error = excluded.error
+                    error = excluded.error,
+                    approval_idempotency_key = COALESCE(
+                        excluded.approval_idempotency_key,
+                        autotuner_runs.approval_idempotency_key
+                    )
                 """,
                 (
                     thread_id,
@@ -221,19 +237,87 @@ class RunStore:
                     _safe_json_dumps(extras),
                     _safe_json_dumps(best_config),
                     error,
+                    approval_idempotency_key,
                 ),
             )
             self._conn.commit()
 
-    def get_run(self, thread_id: str) -> dict[str, Any] | None:
-        """Load one full persisted run row including report, extras, and usage snapshots."""
+    def try_claim_approval(
+        self,
+        thread_id: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Atomically claim approval via DB CAS or return an idempotent replay snapshot.
+
+        Returns one of:
+        - ("claimed", None): caller won exclusive right to execute resume/publish.
+        - ("idempotent_replay", run_row): already finalized with the same idempotency_key.
+        - ("conflict", run_row): already approved/rejected/approving or not awaiting approval.
+        - ("not_found", None): thread_id does not exist in RunStore.
+        """
+        now = _now_iso()
+        clean_key = (idempotency_key or "").strip() or None
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM autotuner_runs WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
-        if row is None:
-            return None
+            if row is None:
+                return "not_found", None
+
+            cur_status = str(row["status"])
+            existing_key = row["approval_idempotency_key"]
+            if (
+                cur_status in {"approved", "rejected"}
+                and clean_key is not None
+                and existing_key == clean_key
+            ):
+                return "idempotent_replay", self._row_to_run_dict(row)
+
+            cur = self._conn.execute(
+                """
+                UPDATE autotuner_runs
+                SET status = 'approving',
+                    approval_idempotency_key = COALESCE(?, approval_idempotency_key),
+                    updated_at = ?
+                WHERE thread_id = ? AND status = 'awaiting_approval'
+                """,
+                (clean_key, now, thread_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 1:
+                return "claimed", None
+            latest = self._conn.execute(
+                "SELECT * FROM autotuner_runs WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            return "conflict", (self._row_to_run_dict(latest) if latest is not None else None)
+
+    def release_approval_claim(
+        self,
+        thread_id: str,
+        *,
+        error: str | None = None,
+    ) -> None:
+        """Revert an in-flight 'approving' claim back to 'awaiting_approval' on failure."""
+        now = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE autotuner_runs
+                SET status = 'awaiting_approval',
+                    approval_idempotency_key = NULL,
+                    error = ?,
+                    updated_at = ?
+                WHERE thread_id = ? AND status = 'approving'
+                """,
+                (error, now, thread_id),
+            )
+            self._conn.commit()
+
+    @staticmethod
+    def _row_to_run_dict(row: sqlite3.Row) -> dict[str, Any]:
         return {
             "thread_id": row["thread_id"],
             "target_id": row["target_id"],
@@ -256,7 +340,19 @@ class RunStore:
             "extras": _safe_json_loads(row["extras_json"]),
             "best_config": _safe_json_loads(row["best_config_json"]),
             "error": row["error"],
+            "approval_idempotency_key": row["approval_idempotency_key"],
         }
+
+    def get_run(self, thread_id: str) -> dict[str, Any] | None:
+        """Load one full persisted run row including report, extras, and usage snapshots."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM autotuner_runs WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_run_dict(row)
 
     def list_runs(
         self,
@@ -373,6 +469,39 @@ class RunStore:
             )
             self._conn.commit()
             return int(cur.lastrowid or 0)
+
+    def update_audit_event(
+        self,
+        audit_id: int,
+        *,
+        event_type: str,
+        decision: str | None = None,
+        destination: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """Finalize a pending audit intent row with outcome details."""
+        now = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE autotuner_audit_logs
+                SET created_at = ?,
+                    event_type = ?,
+                    decision = ?,
+                    destination = ?,
+                    details_json = ?
+                WHERE id = ?
+                """,
+                (
+                    now,
+                    event_type,
+                    decision,
+                    destination,
+                    _safe_json_dumps(details),
+                    int(audit_id),
+                ),
+            )
+            self._conn.commit()
 
     def list_audit_logs(
         self,

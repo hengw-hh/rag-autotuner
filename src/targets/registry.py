@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from src.api.security import redact_target_profile
 from src.evaluator.runner import EvaluationRunner
 from src.targets.base import ExternalTargetAdapter, TargetHealth, TargetProfile
 from src.targets.builtin import BuiltInQdrantTarget
@@ -174,7 +175,7 @@ class TargetRegistry:
             health = self.inspect_target(profile.target_id)
             out.append(
                 {
-                    "profile": profile.model_dump(mode="json"),
+                    "profile": redact_target_profile(profile.model_dump(mode="json")),
                     "health": health.model_dump(mode="json"),
                 }
             )

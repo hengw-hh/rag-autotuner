@@ -19,6 +19,7 @@ class JudgeItem:
     context_blocks: list[str]
     is_unanswerable: bool = False
     abstained: bool = False
+    expected_answer: str | None = None
 
 
 class FaithfulnessJudge:
@@ -39,13 +40,16 @@ class FaithfulnessJudge:
         semaphore: asyncio.Semaphore,
     ) -> float:
         async with semaphore:
-            score = await self.clients.judge_faithfulness(
-                query=item.query,
-                answer=item.answer,
-                context_blocks=item.context_blocks,
-                is_unanswerable=item.is_unanswerable,
-                abstained=item.abstained,
-            )
+            kwargs: dict[str, object] = {
+                "query": item.query,
+                "answer": item.answer,
+                "context_blocks": item.context_blocks,
+                "is_unanswerable": item.is_unanswerable,
+                "abstained": item.abstained,
+            }
+            if item.expected_answer is not None:
+                kwargs["expected_answer"] = item.expected_answer
+            score = await self.clients.judge_faithfulness(**kwargs)  # type: ignore[arg-type]
             return round(max(0.0, min(1.0, float(score))), 4)
 
     async def evaluate_batch(self, items: list[JudgeItem]) -> list[float]:

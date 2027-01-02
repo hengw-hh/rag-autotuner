@@ -373,6 +373,7 @@ class ExternalTargetAdapter(ABC):
         apply_mode: str = "config_file",
         thread_id: str = "",
         reviewer: str = "",
+        idempotency_key: str | None = None,
     ) -> TargetApplyResult:
         """Persist or hot-apply an approved configuration to the target."""
 

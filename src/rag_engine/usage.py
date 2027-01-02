@@ -69,6 +69,7 @@ class RunUsageSummary(BaseModel):
     max_total_tokens: int | None = Field(default=None, ge=1)
     budget_exceeded: bool = False
     budget_exceeded_reason: str = ""
+    judge_parse_errors: int = Field(default=0, ge=0)
     breakdown: list[CategoryUsage] = Field(default_factory=list)
 
 
@@ -102,6 +103,7 @@ class UsageTracker:
         self._stats: dict[str, dict[str, int]] = {}
         self._has_cloud_call = False
         self._has_local_call = False
+        self._judge_parse_errors = 0
 
         self.llm_in_per_1m = float(os.getenv("LLM_INPUT_PRICE_PER_1M", "0.15"))
         self.llm_out_per_1m = float(os.getenv("LLM_OUTPUT_PRICE_PER_1M", "0.60"))
@@ -140,6 +142,10 @@ class UsageTracker:
                 self._has_local_call = True
             elif not self.mock_mode:
                 self._has_cloud_call = True
+
+    def record_judge_parse_error(self, count: int = 1) -> None:
+        with self._lock:
+            self._judge_parse_errors += max(0, int(count))
 
     def _category_cost_usd(
         self,
@@ -190,6 +196,7 @@ class UsageTracker:
             snapshot = {k: dict(v) for k, v in self._stats.items()}
             has_cloud = self._has_cloud_call
             has_local = self._has_local_call
+            judge_parse_errors = self._judge_parse_errors
 
         total_calls = sum(v["calls"] for v in snapshot.values())
         total_prompt = sum(v["prompt_tokens"] for v in snapshot.values())
@@ -257,6 +264,7 @@ class UsageTracker:
             max_total_tokens=self.max_total_tokens,
             budget_exceeded=budget_exceeded,
             budget_exceeded_reason=budget_reason,
+            judge_parse_errors=judge_parse_errors,
             breakdown=breakdown,
         )
 
@@ -284,6 +292,13 @@ def record_usage(
             completion_tokens=completion_tokens,
             is_local=is_local,
         )
+
+
+def record_judge_parse_error(count: int = 1) -> None:
+    """Record an LLM judge JSON parse failure in the active run tracker."""
+    tracker = _ACTIVE_TRACKER.get()
+    if tracker is not None:
+        tracker.record_judge_parse_error(count=count)
 
 
 @contextmanager
