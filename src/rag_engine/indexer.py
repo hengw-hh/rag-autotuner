@@ -23,9 +23,11 @@ from src.schemas.config import IndexProfile
 DEFAULT_DOCS_DIR = Path("data/docs")
 DEFAULT_STORAGE_DIR = Path(os.getenv("QDRANT_STORAGE_PATH", "data/qdrant_storage"))
 
-PROFILE_SPECS: dict[IndexProfile, dict[str, int]] = {
-    "chunk_512": {"chunk_size": 512, "chunk_overlap": 48},
-    "chunk_1024": {"chunk_size": 1024, "chunk_overlap": 192},
+BM25_SATURATION_K = 2.5
+
+PROFILE_SPECS: dict[IndexProfile, dict[str, Any]] = {
+    "chunk_512": {"chunk_size": 512, "chunk_overlap": 48, "prepend_title": False},
+    "chunk_1024": {"chunk_size": 1024, "chunk_overlap": 192, "prepend_title": True},
 }
 
 
@@ -43,21 +45,119 @@ class ChunkRecord:
     profile: IndexProfile
 
 
+def _parse_markdown_blocks(text: str) -> list[tuple[str, str]]:
+    """Parse markdown into structural blocks preserving headings, tables, and paragraphs."""
+    lines = text.strip().splitlines()
+    blocks: list[tuple[str, str]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        stripped = lines[i].strip()
+        if not stripped:
+            i += 1
+            continue
+        if stripped.startswith("#"):
+            blocks.append(("heading", lines[i].rstrip()))
+            i += 1
+            continue
+        if stripped.startswith("|"):
+            table_lines: list[str] = []
+            while i < n and lines[i].strip().startswith("|"):
+                table_lines.append(lines[i].rstrip())
+                i += 1
+            blocks.append(("table", "\n".join(table_lines)))
+            continue
+        para_lines: list[str] = []
+        while (
+            i < n
+            and lines[i].strip()
+            and not lines[i].strip().startswith("#")
+            and not lines[i].strip().startswith("|")
+        ):
+            para_lines.append(lines[i].rstrip())
+            i += 1
+        blocks.append(("paragraph", "\n".join(para_lines)))
+    return blocks
+
+
+def _split_oversized_table(table_text: str, max_chars: int) -> list[str]:
+    """Split a table larger than max_chars on whole row boundaries while keeping header rows."""
+    t_lines = table_text.splitlines()
+    if len(t_lines) <= 2 or len(table_text) <= max_chars:
+        return [table_text]
+    has_sep = len(t_lines) >= 2 and "---" in t_lines[1]
+    header = t_lines[:2] if has_sep else t_lines[:1]
+    body = t_lines[2:] if has_sep else t_lines[1:]
+    header_str = "\n".join(header)
+    parts: list[str] = []
+    cur_rows: list[str] = list(header)
+    cur_len = len(header_str)
+    for row in body:
+        add_len = len(row) + 1
+        if len(cur_rows) > len(header) and cur_len + add_len > max_chars:
+            parts.append("\n".join(cur_rows))
+            cur_rows = list(header) + [row]
+            cur_len = len(header_str) + add_len
+        else:
+            cur_rows.append(row)
+            cur_len += add_len
+    if cur_rows:
+        parts.append("\n".join(cur_rows))
+    return parts
+
+
+def _split_oversized_text(block_text: str, chunk_size: int, overlap: int) -> list[str]:
+    """Fallback splitter for a single oversized paragraph preferring line boundaries."""
+    if len(block_text) <= chunk_size:
+        return [block_text]
+    out: list[str] = []
+    start = 0
+    step = max(1, chunk_size - overlap)
+    while start < len(block_text):
+        end = min(len(block_text), start + chunk_size)
+        if end < len(block_text):
+            nl = block_text.rfind("\n", start + int(chunk_size * 0.5), end)
+            if nl > start:
+                end = nl
+        piece = block_text[start:end].strip()
+        if piece:
+            out.append(piece)
+        if end >= len(block_text):
+            break
+        start = max(start + 1, end - overlap) if end < start + chunk_size else start + step
+    return out
+
+
 def split_markdown(
     doc_id: str,
     text: str,
-    profile: IndexProfile,
+    profile: IndexProfile = "chunk_512",
+    *,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
+    prepend_title: bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Split a markdown document according to the chunk profile."""
+    """Split markdown preserving heading hierarchy and table boundaries.
+
+    Supports independent `chunk_size`, `chunk_overlap`, and `prepend_title` overrides while
+    remaining backwards-compatible with `chunk_512` and `chunk_1024` profiles.
+    """
     spec = PROFILE_SPECS[profile]
-    chunk_size = spec["chunk_size"]
-    overlap = spec["chunk_overlap"]
+    eff_size = max(64, int(spec["chunk_size"] if chunk_size is None else chunk_size))
+    eff_overlap = max(
+        0,
+        min(
+            eff_size - 1,
+            int(spec["chunk_overlap"] if chunk_overlap is None else chunk_overlap),
+        ),
+    )
+    eff_prepend = bool(spec["prepend_title"] if prepend_title is None else prepend_title)
 
-    lines = text.strip().splitlines()
-    title = lines[0].lstrip("#").strip() if lines and lines[0].startswith("#") else doc_id
     full_text = text.strip()
+    lines = full_text.splitlines()
+    title = lines[0].lstrip("#").strip() if lines and lines[0].startswith("#") else doc_id
 
-    if len(full_text) <= chunk_size:
+    if len(full_text) <= eff_size:
         return [
             {
                 "chunk_id": f"{doc_id}::{profile}::0",
@@ -69,25 +169,80 @@ def split_markdown(
             }
         ]
 
+    blocks = _parse_markdown_blocks(full_text)
+    heading_stack: list[tuple[int, str]] = []
+    # Expand oversized blocks into atomic units carrying their active heading breadcrumb
+    units: list[tuple[str, str, list[str]]] = []
+    for btype, btext in blocks:
+        if btype == "heading":
+            level = len(btext) - len(btext.lstrip("#"))
+            heading_stack = [(lvl, h) for lvl, h in heading_stack if lvl < level]
+            heading_stack.append((level, btext))
+            units.append(("heading", btext, [h for _, h in heading_stack]))
+        elif btype == "table":
+            breadcrumb = [h for _, h in heading_stack]
+            for part in _split_oversized_table(btext, eff_size):
+                units.append(("table", part, breadcrumb))
+        else:
+            breadcrumb = [h for _, h in heading_stack]
+            for part in _split_oversized_text(btext, eff_size, eff_overlap):
+                units.append(("paragraph", part, breadcrumb))
+
     raw_chunks: list[str] = []
-    start = 0
-    step = max(1, chunk_size - overlap)
-    while start < len(full_text):
-        end = min(len(full_text), start + chunk_size)
-        if profile == "chunk_1024" and end < len(full_text):
-            # Paragraph/newline aware boundary for chunk_1024 preserves tables & steps better
-            newline_pos = full_text.rfind("\n", start + int(chunk_size * 0.65), end)
-            if newline_pos > start:
-                end = newline_pos
-        piece = full_text[start:end].strip()
-        if piece:
-            # For chunk_1024, retain document title header on continuation chunks for context
-            if profile == "chunk_1024" and start > 0 and not piece.startswith("#"):
-                piece = f"# {title}\n{piece}"
-            raw_chunks.append(piece)
-        if end >= len(full_text):
-            break
-        start = max(start + 1, end - overlap) if profile == "chunk_1024" else start + step
+    cur_parts: list[str] = []
+    cur_breadcrumb: list[str] = []
+
+    def _flush(is_first: bool) -> None:
+        if not cur_parts:
+            return
+        body = "\n\n".join(cur_parts).strip()
+        if not body:
+            return
+        if not is_first and eff_prepend:
+            prefix_lines: list[str] = []
+            # Ensure document H1 title and active sub-heading breadcrumb are preserved
+            title_hdr = f"# {title}"
+            if not body.startswith("#"):
+                if cur_breadcrumb:
+                    if not cur_breadcrumb[0].startswith("# "):
+                        prefix_lines.append(title_hdr)
+                    for h in cur_breadcrumb:
+                        if h not in body and h not in prefix_lines:
+                            prefix_lines.append(h)
+                else:
+                    prefix_lines.append(title_hdr)
+            if prefix_lines:
+                body = "\n".join(prefix_lines) + "\n" + body
+        raw_chunks.append(body)
+
+    for btype, btext, breadcrumb in units:
+        if not cur_parts:
+            cur_parts.append(btext)
+            cur_breadcrumb = list(breadcrumb)
+            continue
+
+        candidate = "\n\n".join(cur_parts + [btext])
+        if len(candidate) <= eff_size:
+            cur_parts.append(btext)
+            if btype == "heading":
+                cur_breadcrumb = list(breadcrumb)
+            continue
+
+        _flush(is_first=(len(raw_chunks) == 0))
+
+        # Carry optional tail overlap from previous non-heading block when configured
+        overlap_parts: list[str] = []
+        if eff_overlap > 0 and cur_parts:
+            last_part = cur_parts[-1]
+            if not last_part.lstrip().startswith("|") and not last_part.lstrip().startswith("#"):
+                tail_snip = last_part[-eff_overlap:].strip()
+                if tail_snip and len(tail_snip) + len(btext) + 2 <= eff_size:
+                    overlap_parts.append(tail_snip)
+
+        cur_parts = overlap_parts + [btext]
+        cur_breadcrumb = list(breadcrumb)
+
+    _flush(is_first=(len(raw_chunks) == 0))
 
     total = len(raw_chunks)
     return [
@@ -352,8 +507,10 @@ class DualIndexStore:
         query: str,
         profile: IndexProfile,
         top_k: int,
+        *,
+        saturation_k: float = BM25_SATURATION_K,
     ) -> list[tuple[ChunkRecord, float]]:
-        """Run BM25 lexical search over the specified chunk profile."""
+        """Run BM25 lexical search with saturated normalization score/(score+k)."""
         with self._lock:
             records = self._chunks_by_profile[profile]
             bm25 = self._bm25_by_profile[profile]
@@ -361,11 +518,12 @@ class DualIndexStore:
             if not q_tokens or not records:
                 return []
             raw_scores = bm25.get_scores(q_tokens)
-            max_score = float(max(raw_scores)) if len(raw_scores) > 0 else 0.0
+            k = max(1e-6, float(saturation_k))
             scored: list[tuple[ChunkRecord, float]] = []
             for rec, score in zip(records, raw_scores, strict=True):
-                norm_score = float(score) / max_score if max_score > 0.0 else 0.0
-                if norm_score > 0.0:
+                s = float(score)
+                if s > 0.0:
+                    norm_score = s / (s + k)
                     scored.append((rec, norm_score))
             scored.sort(key=lambda item: item[1], reverse=True)
             return scored[:top_k]

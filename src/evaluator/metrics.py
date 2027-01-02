@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+from src.rag_engine.clients import tokenize_for_bm25
 from src.schemas.eval import EvalCategory, EvalMetrics, FailureCategory, SampleEvalResult
 
 
@@ -93,6 +94,39 @@ def compute_avg_total_tokens(results: list[SampleEvalResult]) -> float:
     return round(total / len(results), 2)
 
 
+def _has_chunk_split_signal(result: SampleEvalResult) -> bool:
+    """Pure signal-driven CHUNK_SPLIT detection without requiring synthetic category labels.
+
+    Detects when the expected document was hit (doc-level recall) but only a subset of its chunks
+    was retrieved and chunk-level token coverage of expected_answer (or query) is deficient.
+    """
+    expected_set = set(result.expected_doc_ids)
+    if not expected_set or not result.retrieved_chunks:
+        return False
+
+    expected_chunks = [c for c in result.retrieved_chunks if c.doc_id in expected_set]
+    if not expected_chunks:
+        return False
+
+    max_total = max(int(c.total_chunks) for c in expected_chunks)
+    if max_total <= 1:
+        return False
+
+    # Partial document coverage: fewer chunks retrieved than exist in the split document
+    unique_indices = {(c.doc_id, c.chunk_index) for c in expected_chunks}
+    is_partial_doc = len(unique_indices) < max_total
+    if not is_partial_doc:
+        return False
+
+    chunk_tokens = set(tokenize_for_bm25(" ".join(c.content for c in expected_chunks)))
+    target_text = (result.expected_answer or "").strip() or result.query
+    target_tokens = set(tokenize_for_bm25(target_text))
+    if not target_tokens:
+        return False
+    coverage = len(chunk_tokens & target_tokens) / len(target_tokens)
+    return coverage < 0.55
+
+
 def classify_sample_failure(result: SampleEvalResult) -> FailureCategory | None:
     """Deterministically map a low-scoring sample to one of the four failure domains."""
     if result.is_unanswerable:
@@ -102,7 +136,7 @@ def classify_sample_failure(result: SampleEvalResult) -> FailureCategory | None:
         return FailureCategory.HALLUCINATION_OR_ABSTAIN_FAIL
 
     if result.recall_at_k < 1.0:
-        if result.category == EvalCategory.LONG_TABLE_SOP.value:
+        if result.category == EvalCategory.LONG_TABLE_SOP.value or _has_chunk_split_signal(result):
             return FailureCategory.CHUNK_SPLIT
         return FailureCategory.TERM_MISS
 
@@ -114,6 +148,8 @@ def classify_sample_failure(result: SampleEvalResult) -> FailureCategory | None:
         if result.category == EvalCategory.LONG_TABLE_SOP.value and any(
             "chunk_512" in c.chunk_id for c in result.retrieved_chunks
         ):
+            return FailureCategory.CHUNK_SPLIT
+        if _has_chunk_split_signal(result):
             return FailureCategory.CHUNK_SPLIT
         if len(result.retrieved_chunks) >= 4 and result.category == EvalCategory.DISTRACTOR.value:
             return FailureCategory.RANKING_NOISE

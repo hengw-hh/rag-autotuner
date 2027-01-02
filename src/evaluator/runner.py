@@ -7,6 +7,7 @@ import concurrent.futures
 import contextvars
 import json
 import os
+import threading
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -22,8 +23,32 @@ from src.evaluator.metrics import (
 )
 from src.evaluator.scorer import GuardrailThresholds, score_metrics
 from src.rag_engine.pipeline import PipelineResult, RAGPipeline
+from src.rag_engine.usage import BudgetExceededException
 from src.schemas.config import RAGConfig
 from src.schemas.eval import EvalMetrics, EvalSample, SampleEvalResult
+
+_GLOBAL_SEM_LOCK = threading.Lock()
+_GLOBAL_EVAL_SEMAPHORE: threading.Semaphore | None = None
+_GLOBAL_EVAL_LIMIT: int | None = None
+
+
+def get_global_eval_semaphore(limit: int | None = None) -> threading.Semaphore:
+    """Return process-wide concurrency semaphore bounded by EVAL_CONCURRENCY."""
+    global _GLOBAL_EVAL_SEMAPHORE, _GLOBAL_EVAL_LIMIT
+    resolved = max(1, int(os.getenv("EVAL_CONCURRENCY", "4")) if limit is None else int(limit))
+    with _GLOBAL_SEM_LOCK:
+        if _GLOBAL_EVAL_SEMAPHORE is None or _GLOBAL_EVAL_LIMIT != resolved:
+            _GLOBAL_EVAL_SEMAPHORE = threading.Semaphore(resolved)
+            _GLOBAL_EVAL_LIMIT = resolved
+        return _GLOBAL_EVAL_SEMAPHORE
+
+
+def reset_global_eval_semaphore() -> None:
+    """Reset process-wide concurrency semaphore (useful in tests changing EVAL_CONCURRENCY)."""
+    global _GLOBAL_EVAL_SEMAPHORE, _GLOBAL_EVAL_LIMIT
+    with _GLOBAL_SEM_LOCK:
+        _GLOBAL_EVAL_SEMAPHORE = None
+        _GLOBAL_EVAL_LIMIT = None
 
 
 def load_eval_samples(path: str | Path) -> list[EvalSample]:
@@ -43,6 +68,7 @@ class EvaluationResult(BaseModel):
     config: RAGConfig
     metrics: EvalMetrics
     samples: list[SampleEvalResult] = Field(default_factory=list)
+    budget_aborted: bool = False
 
 
 class EvaluationRunner:
@@ -69,14 +95,49 @@ class EvaluationRunner:
         config: RAGConfig,
         baseline_metrics: EvalMetrics | None = None,
     ) -> EvaluationResult:
-        """Asynchronously run bounded-concurrency RAG evaluation over all samples."""
+        """Asynchronously run globally bounded-concurrency RAG evaluation over all samples."""
         sem = asyncio.Semaphore(self.max_concurrency)
+        global_sem = get_global_eval_semaphore()
+        budget_hit = threading.Event()
 
-        async def _run_sample(sample: EvalSample) -> PipelineResult:
+        def _bounded_pipeline_run(query: str) -> PipelineResult | None:
+            if budget_hit.is_set():
+                return None
+            with global_sem:
+                if budget_hit.is_set():
+                    return None
+                try:
+                    return self.pipeline.run(query, config)
+                except BudgetExceededException:
+                    budget_hit.set()
+                    return None
+
+        async def _run_sample(sample: EvalSample) -> PipelineResult | None:
             async with sem:
-                return await asyncio.to_thread(self.pipeline.run, sample.query, config)
+                if budget_hit.is_set():
+                    return None
+                return await asyncio.to_thread(_bounded_pipeline_run, sample.query)
 
-        pipeline_outputs = list(await asyncio.gather(*(_run_sample(s) for s in samples)))
+        raw_outputs = list(await asyncio.gather(*(_run_sample(s) for s in samples)))
+        completed_pairs: list[tuple[EvalSample, PipelineResult]] = [
+            (s, out)
+            for s, out in zip(samples, raw_outputs, strict=True)
+            if out is not None
+        ]
+
+        if not completed_pairs:
+            raw_metrics = aggregate_metrics([])
+            scored_metrics = score_metrics(
+                raw_metrics,
+                baseline=baseline_metrics,
+                thresholds=self.thresholds,
+            )
+            return EvaluationResult(
+                config=config,
+                metrics=scored_metrics,
+                samples=[],
+                budget_aborted=budget_hit.is_set(),
+            )
 
         judge_items = [
             JudgeItem(
@@ -88,12 +149,19 @@ class EvaluationRunner:
                 abstained=out.abstained,
                 expected_answer=sample.expected_answer,
             )
-            for sample, out in zip(samples, pipeline_outputs, strict=True)
+            for sample, out in completed_pairs
         ]
-        faithfulness_scores = await self.judge.evaluate_batch(judge_items)
+        if budget_hit.is_set():
+            faithfulness_scores = [0.0 for _ in judge_items]
+        else:
+            try:
+                faithfulness_scores = await self.judge.evaluate_batch(judge_items)
+            except BudgetExceededException:
+                budget_hit.set()
+                faithfulness_scores = [0.0 for _ in judge_items]
 
         sample_results: list[SampleEvalResult] = []
-        for sample, out, faith in zip(samples, pipeline_outputs, faithfulness_scores, strict=True):
+        for (sample, out), faith in zip(completed_pairs, faithfulness_scores, strict=True):
             recall = compute_recall_at_k(sample.expected_doc_ids, out.retrieved_doc_ids)
             mrr = compute_mrr(sample.expected_doc_ids, out.retrieved_doc_ids)
             ndcg = compute_ndcg_at_k(sample.expected_doc_ids, out.retrieved_doc_ids)
@@ -135,7 +203,12 @@ class EvaluationRunner:
             baseline=baseline_metrics,
             thresholds=self.thresholds,
         )
-        return EvaluationResult(config=config, metrics=scored_metrics, samples=sample_results)
+        return EvaluationResult(
+            config=config,
+            metrics=scored_metrics,
+            samples=sample_results,
+            budget_aborted=budget_hit.is_set(),
+        )
 
     def evaluate(
         self,

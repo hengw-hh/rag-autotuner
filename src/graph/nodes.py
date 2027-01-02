@@ -15,6 +15,7 @@ from src.evaluator.holdout_generator import (
     generate_corpus_holdout,
     load_markdown_corpus,
 )
+from src.evaluator.metrics import aggregate_metrics
 from src.evaluator.runner import EvaluationRunner, load_eval_samples
 from src.graph.arbitrator import arbitrate_proposals
 from src.graph.subgraphs.grounding_specialist import (
@@ -22,7 +23,7 @@ from src.graph.subgraphs.grounding_specialist import (
     run_grounding_specialist,
 )
 from src.graph.subgraphs.retrieval_specialist import run_retrieval_specialist
-from src.rag_engine.usage import get_active_tracker
+from src.rag_engine.usage import BudgetExceededException, get_active_tracker
 from src.reporter.generator import build_comparison_report, write_report_files
 from src.schemas.config import RAGConfig
 from src.schemas.eval import EvalMetrics, FailureCategory, SampleEvalResult
@@ -76,6 +77,16 @@ def _to_bad_case_summary(sample: SampleEvalResult) -> dict[str, Any]:
     return summary.model_dump(mode="json")
 
 
+def _summarize_failure_breakdown(samples: list[dict[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for s in samples:
+        cat = s.get("failure_category")
+        if cat:
+            key = str(cat)
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any]:
     """Build node callables bound to a shared EvaluationRunner."""
     eval_runner = runner or EvaluationRunner()
@@ -87,6 +98,21 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
 
         metrics_dict = result.metrics.model_dump(mode="json")
         samples_list = [s.model_dump(mode="json") for s in result.samples]
+        baseline_history_entry = {
+            "round_num": 0,
+            "label": "Baseline",
+            "config": baseline_cfg.normalized_dict(),
+            "composite_score": result.metrics.composite_score,
+            "recall_at_k": result.metrics.recall_at_k,
+            "mrr": result.metrics.mrr,
+            "ndcg_at_k": result.metrics.ndcg_at_k,
+            "faithfulness": result.metrics.faithfulness,
+            "abstain_accuracy": result.metrics.abstain_accuracy,
+            "p95_latency_ms": result.metrics.p95_latency_ms,
+            "avg_total_tokens": result.metrics.avg_total_tokens,
+            "guardrail_violated": result.metrics.guardrail_violated,
+            "failure_breakdown": _summarize_failure_breakdown(samples_list),
+        }
         return {
             "current_round": 0,
             "no_improve_streak": 0,
@@ -99,6 +125,7 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
             "best_dev_samples": samples_list,
             "tested_fingerprints": [baseline_cfg.fingerprint()],
             "round_summaries": [],
+            "experiment_history": [baseline_history_entry],
             "round_experiments": [{"__reset__": True}],
         }
 
@@ -130,13 +157,25 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
 
     def retrieval_specialist_node(state: dict[str, Any]) -> dict[str, Any]:
         """Invoke Retrieval Specialist subgraph with strictly isolated private SpecialistState."""
-        proposal = run_retrieval_specialist(
-            round_num=int(state["current_round"]),
-            current_config=dict(state["best_config"]),
-            bad_cases=list(state.get("triaged_retrieval_cases", []))[:MAX_SPECIALIST_BAD_CASES],
-            pipeline=eval_runner.pipeline,
-            store=eval_runner.pipeline.index_store,
-        )
+        try:
+            proposal = run_retrieval_specialist(
+                round_num=int(state["current_round"]),
+                current_config=dict(state["best_config"]),
+                bad_cases=list(state.get("triaged_retrieval_cases", []))[
+                    :MAX_SPECIALIST_BAD_CASES
+                ],
+                pipeline=eval_runner.pipeline,
+                store=eval_runner.pipeline.index_store,
+            )
+        except BudgetExceededException as exc:
+            proposal = SpecialistProposal(
+                specialist="retrieval_specialist",
+                round_num=int(state["current_round"]),
+                skipped=True,
+                skip_reason=f"Budget circuit breaker tripped: {exc.reason}",
+                rationale="Skipped due to real-time budget cap.",
+                confidence=1.0,
+            )
         trace = SpecialistTraceEntry(
             round_num=proposal.round_num,
             specialist=proposal.specialist,
@@ -156,12 +195,24 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
 
     def grounding_specialist_node(state: dict[str, Any]) -> dict[str, Any]:
         """Invoke Grounding Specialist subgraph with strictly isolated private SpecialistState."""
-        proposal = run_grounding_specialist(
-            round_num=int(state["current_round"]),
-            current_config=dict(state["best_config"]),
-            bad_cases=list(state.get("triaged_grounding_cases", []))[:MAX_SPECIALIST_BAD_CASES],
-            pipeline=eval_runner.pipeline,
-        )
+        try:
+            proposal = run_grounding_specialist(
+                round_num=int(state["current_round"]),
+                current_config=dict(state["best_config"]),
+                bad_cases=list(state.get("triaged_grounding_cases", []))[
+                    :MAX_SPECIALIST_BAD_CASES
+                ],
+                pipeline=eval_runner.pipeline,
+            )
+        except BudgetExceededException as exc:
+            proposal = SpecialistProposal(
+                specialist="grounding_specialist",
+                round_num=int(state["current_round"]),
+                skipped=True,
+                skip_reason=f"Budget circuit breaker tripped: {exc.reason}",
+                rationale="Skipped due to real-time budget cap.",
+                confidence=1.0,
+            )
         trace = SpecialistTraceEntry(
             round_num=proposal.round_num,
             specialist=proposal.specialist,
@@ -182,6 +233,25 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
     def budget_arbitrator(state: dict[str, Any]) -> dict[str, Any]:
         """Synthesize deduplicated Pareto candidate configs under cost guardrails."""
         round_num = int(state["current_round"])
+        tracker = get_active_tracker()
+        if tracker is not None:
+            budget_exceeded, budget_reason = tracker.check_budget()
+            if budget_exceeded:
+                trace = ArbitrationTraceEntry(
+                    round_num=round_num,
+                    reasoning_mode="deterministic_mock",
+                    conflicts=[],
+                    selected_candidates=[],
+                    deduplicated_count=0,
+                    summary=f"Round {round_num} skipped candidate fan-out: {budget_reason}.",
+                )
+                return {
+                    "arbitration_result": trace.model_dump(mode="json"),
+                    "candidate_configs": [],
+                    "arbitration_traces": [trace.model_dump(mode="json")],
+                }
+
+        baseline_cfg = RAGConfig.model_validate(state["baseline_config"])
         current_best = RAGConfig.model_validate(state["best_config"])
         baseline_metrics = EvalMetrics.model_validate(state["baseline_dev_metrics"])
         retrieval_prop = (
@@ -204,6 +274,9 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
             grounding_proposal=grounding_prop,
             tested_fingerprints=tested,
             clients=eval_runner.pipeline.clients,
+            baseline_config=baseline_cfg,
+            round_summaries=list(state.get("round_summaries", [])),
+            tested_configs=list(state.get("experiment_history", [])),
         )
         trace = ArbitrationTraceEntry(
             round_num=arb.round_num,
@@ -270,6 +343,7 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
                     "fingerprint": cfg.fingerprint(),
                     "metrics": result.metrics.model_dump(mode="json"),
                     "samples": [s.model_dump(mode="json") for s in result.samples],
+                    "budget_aborted": result.budget_aborted,
                 }
             ]
         }
@@ -287,16 +361,38 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
         best_samples = list(state["best_dev_samples"])
 
         tested_fps = list(state.get("tested_fingerprints", []))
+        history = list(state.get("experiment_history", []))
         experiments = list(state.get("round_experiments", []))
+        complete_experiments = [e for e in experiments if not bool(e.get("budget_aborted", False))]
+
         for exp in experiments:
             fp = exp.get("fingerprint")
             if fp and fp not in tested_fps:
                 tested_fps.append(fp)
+            exp_metrics = exp.get("metrics") or {}
+            history.append(
+                {
+                    "round_num": round_num,
+                    "label": exp.get("label", ""),
+                    "config": exp.get("config", {}),
+                    "composite_score": exp_metrics.get("composite_score", 0.0),
+                    "recall_at_k": exp_metrics.get("recall_at_k", 0.0),
+                    "mrr": exp_metrics.get("mrr", 0.0),
+                    "ndcg_at_k": exp_metrics.get("ndcg_at_k", 0.0),
+                    "faithfulness": exp_metrics.get("faithfulness", 0.0),
+                    "abstain_accuracy": exp_metrics.get("abstain_accuracy", 0.0),
+                    "p95_latency_ms": exp_metrics.get("p95_latency_ms", 0.0),
+                    "avg_total_tokens": exp_metrics.get("avg_total_tokens", 0.0),
+                    "guardrail_violated": bool(exp_metrics.get("guardrail_violated", False)),
+                    "budget_aborted": bool(exp.get("budget_aborted", False)),
+                    "failure_breakdown": _summarize_failure_breakdown(exp.get("samples", [])),
+                }
+            )
 
         improved = False
-        if experiments:
+        if complete_experiments:
             experiments_sorted = sorted(
-                experiments,
+                complete_experiments,
                 key=lambda e: (
                     not bool(e["metrics"].get("guardrail_violated", False)),
                     float(e["metrics"]["composite_score"]),
@@ -350,6 +446,7 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
             "best_dev_metrics": best_metrics,
             "best_dev_samples": best_samples,
             "tested_fingerprints": tested_fps,
+            "experiment_history": history,
             "no_improve_streak": no_improve_streak,
             "stop_reason": stop_reason,
             "round_summaries": summaries,
@@ -407,15 +504,31 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
         baseline_cfg = RAGConfig.model_validate(state["baseline_config"])
         best_cfg = RAGConfig.model_validate(state["best_config"])
 
-        baseline_res = eval_runner.evaluate(holdout_samples, baseline_cfg, baseline_metrics=None)
-        best_res = eval_runner.evaluate(
-            holdout_samples,
-            best_cfg,
-            baseline_metrics=baseline_res.metrics,
-        )
+        try:
+            baseline_res = eval_runner.evaluate(
+                holdout_samples, baseline_cfg, baseline_metrics=None
+            )
+            best_res = eval_runner.evaluate(
+                holdout_samples,
+                best_cfg,
+                baseline_metrics=baseline_res.metrics,
+            )
+            base_m = baseline_res.metrics
+            best_m = best_res.metrics
+            base_samples_out = [s.model_dump(mode="json") for s in baseline_res.samples]
+            best_samples_out = [s.model_dump(mode="json") for s in best_res.samples]
+        except BudgetExceededException:
+            empty_m = aggregate_metrics([])
+            base_m = empty_m
+            best_m = empty_m
+            base_samples_out = []
+            best_samples_out = []
+
         return {
-            "baseline_holdout_metrics": baseline_res.metrics.model_dump(mode="json"),
-            "best_holdout_metrics": best_res.metrics.model_dump(mode="json"),
+            "baseline_holdout_metrics": base_m.model_dump(mode="json"),
+            "best_holdout_metrics": best_m.model_dump(mode="json"),
+            "baseline_holdout_samples": base_samples_out,
+            "best_holdout_samples": best_samples_out,
             "holdout_provenance": provenance.model_dump(mode="json"),
         }
 
@@ -425,6 +538,22 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
         usage_dict = tracker.summary().model_dump(mode="json") if tracker is not None else None
         raw_prov = state.get("holdout_provenance")
         provenance = HoldoutProvenance.model_validate(raw_prov) if raw_prov else None
+        round_sums = [
+            RoundSummary.model_validate(r) for r in state.get("round_summaries", [])
+        ]
+        num_candidates = max(
+            1,
+            sum(r.candidate_count for r in round_sums)
+            or max(1, len(state.get("tested_fingerprints", [])) - 1),
+        )
+        base_holdout_samples = [
+            SampleEvalResult.model_validate(s)
+            for s in state.get("baseline_holdout_samples", [])
+        ]
+        best_holdout_samples = [
+            SampleEvalResult.model_validate(s)
+            for s in state.get("best_holdout_samples", [])
+        ]
         report = build_comparison_report(
             thread_id=state["thread_id"],
             baseline_config=RAGConfig.model_validate(state["baseline_config"]),
@@ -439,9 +568,7 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
             best_dev_samples=[
                 SampleEvalResult.model_validate(s) for s in state["best_dev_samples"]
             ],
-            round_summaries=[
-                RoundSummary.model_validate(r) for r in state.get("round_summaries", [])
-            ],
+            round_summaries=round_sums,
             specialist_traces=[
                 SpecialistTraceEntry.model_validate(t) for t in state.get("specialist_traces", [])
             ],
@@ -452,6 +579,9 @@ def make_workflow_nodes(runner: EvaluationRunner | None = None) -> dict[str, Any
             approval_status="pending",
             usage_summary=usage_dict,
             holdout_provenance=provenance,
+            baseline_holdout_samples=base_holdout_samples or None,
+            best_holdout_samples=best_holdout_samples or None,
+            num_candidates=num_candidates,
         )
         json_path, md_path = write_report_files(report, Path(state.get("report_dir", "reports")))
         return {

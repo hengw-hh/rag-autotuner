@@ -39,6 +39,19 @@ _ACTIVE_TRACKER: contextvars.ContextVar[UsageTracker | None] = contextvars.Conte
 )
 
 
+class BudgetExceededException(RuntimeError):
+    """Raised immediately before a model call when hard USD or token budget cap is exceeded."""
+
+    def __init__(self, reason: str, summary: RunUsageSummary | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.summary = summary
+
+
+class RunCancelledException(RuntimeError):
+    """Raised when a running tuning job is cancelled via cancel_event."""
+
+
 class CategoryUsage(BaseModel):
     """Per-API-category call, token, and estimated cost breakdown."""
 
@@ -97,6 +110,7 @@ class UsageTracker:
         mock_mode: bool = True,
         max_budget_usd: float | None = None,
         max_total_tokens: int | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.mock_mode = mock_mode
         self._lock = threading.Lock()
@@ -104,6 +118,9 @@ class UsageTracker:
         self._has_cloud_call = False
         self._has_local_call = False
         self._judge_parse_errors = 0
+        self._budget_tripped = False
+        self._budget_tripped_reason = ""
+        self.cancel_event = cancel_event
 
         self.llm_in_per_1m = float(os.getenv("LLM_INPUT_PRICE_PER_1M", "0.15"))
         self.llm_out_per_1m = float(os.getenv("LLM_OUTPUT_PRICE_PER_1M", "0.60"))
@@ -178,11 +195,65 @@ class UsageTracker:
             return True, "; ".join(reasons)
         return False, ""
 
+    def before_call(
+        self,
+        category: UsageCategory,
+        *,
+        estimated_prompt_tokens: int = 0,
+        estimated_completion_tokens: int = 0,
+    ) -> None:
+        """Pre-flight budget & cancellation gate called BEFORE every model invocation."""
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise RunCancelledException("Run cancelled before model call.")
+
+        if self.max_budget_usd is None and self.max_total_tokens is None:
+            return
+
+        with self._lock:
+            snapshot = {k: dict(v) for k, v in self._stats.items()}
+            already_tripped = self._budget_tripped
+            tripped_reason = self._budget_tripped_reason
+
+        if already_tripped:
+            raise BudgetExceededException(tripped_reason or "Budget cap exceeded.")
+
+        cur_tokens = sum(v["prompt_tokens"] + v["completion_tokens"] for v in snapshot.values())
+        cur_usd = sum(
+            self._category_cost_usd(cat, v["calls"], v["prompt_tokens"], v["completion_tokens"])
+            for cat, v in snapshot.items()
+        )
+        exceeded, reason = self._evaluate_budget(cur_usd, cur_tokens)
+        if not exceeded and (estimated_prompt_tokens > 0 or estimated_completion_tokens > 0):
+            proj_tokens = (
+                cur_tokens + max(0, int(estimated_prompt_tokens))
+                + max(0, int(estimated_completion_tokens))
+            )
+            add_usd = self._category_cost_usd(
+                category,
+                1,
+                max(0, int(estimated_prompt_tokens)),
+                max(0, int(estimated_completion_tokens)),
+            )
+            # Block pre-emptively if projected call would exceed configured cap
+            # (allow first call only if it fits within budget; block strictly if already > 0 or
+            # single projected call exceeds hard cap)
+            proj_exceeded, proj_reason = self._evaluate_budget(cur_usd + add_usd, proj_tokens)
+            if proj_exceeded and cur_tokens > 0:
+                exceeded, reason = True, proj_reason
+
+        if exceeded:
+            with self._lock:
+                self._budget_tripped = True
+                self._budget_tripped_reason = reason
+            raise BudgetExceededException(reason, summary=self.summary())
+
     def check_budget(self) -> tuple[bool, str]:
         """Return (exceeded, reason) when configured hard token or USD caps are reached."""
         if self.max_budget_usd is None and self.max_total_tokens is None:
             return False, ""
         with self._lock:
+            if self._budget_tripped:
+                return True, self._budget_tripped_reason
             snapshot = {k: dict(v) for k, v in self._stats.items()}
         total_tokens = sum(v["prompt_tokens"] + v["completion_tokens"] for v in snapshot.values())
         est_usd = sum(
@@ -248,6 +319,10 @@ class UsageTracker:
             )
 
         budget_exceeded, budget_reason = self._evaluate_budget(est_usd, total_tokens)
+        with self._lock:
+            if self._budget_tripped and not budget_exceeded:
+                budget_exceeded = True
+                budget_reason = self._budget_tripped_reason
 
         return RunUsageSummary(
             mock_mode=self.mock_mode,
@@ -272,6 +347,22 @@ class UsageTracker:
 def get_active_tracker() -> UsageTracker | None:
     """Return the active run's UsageTracker if inside a usage_scope."""
     return _ACTIVE_TRACKER.get()
+
+
+def check_budget_before_call(
+    category: UsageCategory,
+    *,
+    estimated_prompt_tokens: int = 0,
+    estimated_completion_tokens: int = 0,
+) -> None:
+    """Enforce real-time budget & cancellation guard in the active usage_scope."""
+    tracker = _ACTIVE_TRACKER.get()
+    if tracker is not None:
+        tracker.before_call(
+            category,
+            estimated_prompt_tokens=estimated_prompt_tokens,
+            estimated_completion_tokens=estimated_completion_tokens,
+        )
 
 
 def record_usage(

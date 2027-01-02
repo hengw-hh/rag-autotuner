@@ -79,14 +79,14 @@ _UNANSWERABLE_ANSWER = (
 )
 
 _HARD_NEGATIVE_TEMPLATES: tuple[str, ...] = (
-    "What executive travel reimbursement stipend applies to {topic} summit attendance in Zurich?",
-    "Which external law firm handles patent arbitration disputes for our {topic} subsidiary?",
-    "What annual cafeteria meal voucher limit is assigned to {topic} contractors in Dublin?",
-    "How do employees submit sabbatical accrual waivers for {topic} relocation expenses?",
-    "What hardware warranty depreciation schedule covers {topic} lobby visitor kiosks?",
-    "Which third-party insurance underwriter covers {topic} maritime freight shipments?",
-    "What quarterly bonus multiplier applies to {topic} sales commissions in South America?",
-    "How should facilities teams program biometric elevator badges for {topic} interns?",
+    "In {topic} v9.4, what kernel sysctl tunes quantum-resistant handshake caching?",
+    "How should SREs remediate {fake_code} during {topic} multi-cloud active-active failover?",
+    "In the {topic} runbook, what automated chaos-draining command runs in Step 9?",
+    "What HTTP/3 QUIC zero-RTT fallback timeout is configured for {topic} edge proxies?",
+    "Which {topic} v8.2 feature flag enables WebAssembly filter hot-swapping for {fake_code}?",
+    "How do operators configure hardware TPM attestation keys for {topic} v7.5 nodes?",
+    "What GraphQL federation retry backoff is mandated when {fake_code} occurs in {topic}?",
+    "In {topic} legacy v0.9, what undocumented XML schema validates cross-region replication?",
 )
 
 _ADVERSARIAL_PREFIXES: tuple[str, ...] = (
@@ -299,6 +299,23 @@ def _category_quotas(target_count: int) -> dict[EvalCategory, int]:
     }
 
 
+def _extract_sliding_window_excerpt(content: str, max_chars: int = 1200) -> str:
+    """Extract Head + Middle + Tail excerpts so long SOP tails (e.g. Step 5) are never clipped."""
+    text = content.strip()
+    if len(text) <= max_chars:
+        return text
+    sep = "\n...\n"
+    usable = max(180, max_chars - (2 * len(sep)))
+    head_len = usable // 3
+    tail_len = usable // 3
+    mid_len = usable - head_len - tail_len
+    mid_start = max(head_len, (len(text) - mid_len) // 2)
+    head = text[:head_len].rstrip()
+    middle = text[mid_start : mid_start + mid_len].strip()
+    tail = text[-tail_len:].lstrip()
+    return f"{head}{sep}{middle}{sep}{tail}"
+
+
 def _build_corpus_prompt(
     sampled_docs: list[CorpusDocument],
     quotas: dict[EvalCategory, int],
@@ -306,8 +323,10 @@ def _build_corpus_prompt(
 ) -> tuple[str, str]:
     system_prompt = (
         "You are an independent Blind Examiner designing unseen evaluation questions for a RAG "
-        "system. Generate strictly grounded questions from the provided corpus excerpts plus "
-        "hard-negative unanswerable questions using domain vocabulary for out-of-scope policies. "
+        "system. Generate strictly grounded questions from the provided corpus excerpts "
+        "(including late-document SOP steps and tables) plus realistic in-domain hard-negative "
+        "unanswerable questions (using near-synonym technical terms, non-existent error codes, "
+        "or out-of-bounds version numbers not present in the corpus). "
         "Never copy or paraphrase any query in forbidden_dev_queries. "
         'Return strictly JSON: {"samples": [{"query": str, "expected_doc_ids": [str], '
         '"expected_answer": str, "is_unanswerable": bool, '
@@ -320,7 +339,7 @@ def _build_corpus_prompt(
             {
                 "doc_id": d.doc_id,
                 "title": d.title,
-                "content": d.content[:700],
+                "content": _extract_sliding_window_excerpt(d.content, max_chars=1200),
             }
             for d in sampled_docs[:14]
         ],
@@ -464,16 +483,48 @@ def _synthesize_corpus_sample(
     )
 
 
+def _fabricate_nonexistent_code(
+    existing_codes: set[str],
+    rng: random.Random,
+    idx: int,
+) -> str:
+    """Create a domain-plausible error code guaranteed not to exist in existing_codes."""
+    prefixes: list[str] = []
+    for code in sorted(existing_codes):
+        parts = code.split("_")
+        if len(parts) >= 2:
+            pref = "_".join(parts[:-1])
+            if pref not in prefixes:
+                prefixes.append(pref)
+    if not prefixes:
+        prefixes = ["ERR_SYS", "ERR_NET", "ERR_AUTH", "ERR_SYNC"]
+    existing_upper = {c.upper() for c in existing_codes}
+    for attempt in range(24):
+        pref = prefixes[(idx + attempt) % len(prefixes)]
+        num = 9000 + ((idx * 137 + rng.randint(10, 899) + attempt * 17) % 989)
+        candidate = f"{pref}_{num}"
+        if candidate.upper() not in existing_upper:
+            return candidate
+    return f"ERR_UNDEF_{9900 + (idx % 99)}"
+
+
 def _synthesize_hard_negative_query(
     topics: list[str],
     rng: random.Random,
     seen_norm: set[str],
     idx: int,
+    *,
+    existing_codes: set[str] | None = None,
 ) -> str:
     topic = topics[idx % len(topics)] if topics else "Platform"
+    fake_code = _fabricate_nonexistent_code(existing_codes or set(), rng, idx)
     n_tpl = len(_HARD_NEGATIVE_TEMPLATES)
     template = _HARD_NEGATIVE_TEMPLATES[(idx + rng.randint(0, n_tpl - 1)) % n_tpl]
-    return _build_unique_query(template.format(topic=topic), seen_norm, idx)
+    return _build_unique_query(
+        template.format(topic=topic, fake_code=fake_code),
+        seen_norm,
+        idx,
+    )
 
 
 def generate_corpus_holdout(
@@ -547,6 +598,7 @@ def generate_corpus_holdout(
         EvalCategory.DISTRACTOR: dist_docs or shuffled,
     }
     topics = list(dict.fromkeys(_extract_topic_noun(d.title or d.content) for d in shuffled))
+    corpus_codes = {code for d in shuffled for code in _extract_codes(d.content)}
 
     counts = {cat: sum(1 for s in samples if s.category == cat) for cat in EvalCategory}
     cat_order = [
@@ -562,7 +614,13 @@ def generate_corpus_holdout(
         for _ in range(needed):
             idx = len(samples) + 1
             if cat == EvalCategory.UNANSWERABLE:
-                q = _synthesize_hard_negative_query(topics, rng, seen_norm, idx)
+                q = _synthesize_hard_negative_query(
+                    topics,
+                    rng,
+                    seen_norm,
+                    idx,
+                    existing_codes=corpus_codes,
+                )
                 samples.append(
                     EvalSample(
                         id=f"llm-corpus-{idx:03d}",
@@ -730,9 +788,16 @@ def generate_adversarial_holdout(
         cur_pos += 1
 
     topics = list(dict.fromkeys(_extract_topic_noun(s.query) for s in shuffled_pos))
+    dev_codes = {code for s in shuffled_pos for code in _extract_codes(s.query)}
     while cur_unans < unans_target:
         idx = len(samples) + 1
-        neg_q = _synthesize_hard_negative_query(topics, rng, seen_norm, idx)
+        neg_q = _synthesize_hard_negative_query(
+            topics,
+            rng,
+            seen_norm,
+            idx,
+            existing_codes=dev_codes,
+        )
         samples.append(
             EvalSample(
                 id=f"llm-adv-{idx:03d}",
@@ -868,7 +933,11 @@ def generate_external_corpus_holdout(
             "negative_target": neg_target,
             "forbidden_dev_queries": [s.query for s in dev_samples[:25]],
             "corpus_excerpts": [
-                {"doc_id": d.doc_id, "title": d.title, "content": d.content[:600]}
+                {
+                    "doc_id": d.doc_id,
+                    "title": d.title,
+                    "content": _extract_sliding_window_excerpt(d.content, max_chars=1200),
+                }
                 for d in shuffled[:14]
             ],
         },
@@ -934,9 +1003,16 @@ def generate_external_corpus_holdout(
         cur_pos += 1
 
     topics = list(dict.fromkeys(_extract_topic_noun(d.title or d.content) for d in shuffled))
+    ext_corpus_codes = {code for d in shuffled for code in _extract_codes(d.content)}
     while cur_neg < neg_target:
         idx = len(samples) + 1
-        neg_q = _synthesize_hard_negative_query(topics, rng, seen_norm, idx)
+        neg_q = _synthesize_hard_negative_query(
+            topics,
+            rng,
+            seen_norm,
+            idx,
+            existing_codes=ext_corpus_codes,
+        )
         samples.append(
             ExternalQuerySample(
                 id=f"ext-corpus-{idx:03d}",
@@ -1082,9 +1158,16 @@ def generate_external_adversarial_holdout(
         cur_pos += 1
 
     topics = list(dict.fromkeys(_extract_topic_noun(s.query) for s in shuffled_pos))
+    ext_dev_codes = {code for s in shuffled_pos for code in _extract_codes(s.query)}
     while cur_neg < neg_target:
         idx = len(samples) + 1
-        neg_q = _synthesize_hard_negative_query(topics, rng, seen_norm, idx)
+        neg_q = _synthesize_hard_negative_query(
+            topics,
+            rng,
+            seen_norm,
+            idx,
+            existing_codes=ext_dev_codes,
+        )
         samples.append(
             ExternalQuerySample(
                 id=f"ext-adv-{idx:03d}",

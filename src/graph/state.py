@@ -54,12 +54,15 @@ class AutoTunerState(TypedDict, total=False):
     # Parallel experiment fan-out & audit trails
     round_experiments: Annotated[list[dict[str, Any]], merge_round_experiments]
     round_summaries: list[dict[str, Any]]
+    experiment_history: list[dict[str, Any]]
     specialist_traces: Annotated[list[dict[str, Any]], operator.add]
     arbitration_traces: Annotated[list[dict[str, Any]], operator.add]
 
     # Final blind Holdout evaluation (populated ONLY by eval_holdout after tuning ends)
     baseline_holdout_metrics: dict[str, Any] | None
     best_holdout_metrics: dict[str, Any] | None
+    baseline_holdout_samples: list[dict[str, Any]]
+    best_holdout_samples: list[dict[str, Any]]
     holdout_provenance: dict[str, Any] | None
 
     # Report & HITL approval

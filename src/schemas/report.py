@@ -85,13 +85,15 @@ class RoundSummary(BaseModel):
 
 
 class PairedSignificanceReport(BaseModel):
-    """Paired bootstrap confidence interval and significance verdict on Dev samples."""
+    """Paired bootstrap confidence interval and significance verdict on paired samples."""
 
     sample_count: int = Field(ge=0)
     mean_delta: float
     ci_low: float
     ci_high: float
     p_value: float = Field(ge=0.0, le=1.0)
+    adjusted_p_value: float | None = Field(default=None, ge=0.0, le=1.0)
+    num_candidates: int = Field(default=1, ge=1)
     wins: int = Field(ge=0)
     losses: int = Field(ge=0)
     ties: int = Field(ge=0)
@@ -133,6 +135,7 @@ class ComparisonReport(BaseModel):
     arbitration_traces: list[ArbitrationTraceEntry] = Field(default_factory=list)
     usage_summary: dict[str, Any] | None = None
     dev_significance: PairedSignificanceReport | None = None
+    holdout_significance: PairedSignificanceReport | None = None
     generalization_check: GeneralizationCheck | None = None
     holdout_provenance: HoldoutProvenance | None = None
     approval_status: Literal["pending", "approved", "rejected"] = "pending"

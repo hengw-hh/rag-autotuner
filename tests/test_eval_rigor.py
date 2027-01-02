@@ -250,8 +250,8 @@ def test_external_workflow_attaches_rigor_fields_in_generate_report(tmp_path: Pa
                 name=self.profile.name,
                 kind="http_rag",
                 available=True,
-                dev_count=4,
-                holdout_count=2,
+                dev_count=10,
+                holdout_count=8,
             )
 
         def baseline_config(self) -> ExternalSearchConfig:
@@ -266,7 +266,7 @@ def test_external_workflow_attaches_rigor_fields_in_generate_report(tmp_path: Pa
                     expected_terms=["term"],
                     split="dev",
                 )
-                for i in range(4)
+                for i in range(10)
             ]
 
         def load_holdout_samples(self) -> list[ExternalQuerySample]:
@@ -278,7 +278,7 @@ def test_external_workflow_attaches_rigor_fields_in_generate_report(tmp_path: Pa
                     expected_terms=["term"],
                     split="holdout",
                 )
-                for i in range(2)
+                for i in range(8)
             ]
 
         def evaluate_samples(

@@ -27,13 +27,13 @@ from src.evaluator.judge import FaithfulnessJudge, JudgeItem
 if TYPE_CHECKING:
     from src.evaluator.holdout_generator import CorpusDocument
 from src.rag_engine.clients import (
-    ABSTAIN_PREFIX,
     ModelClients,
     estimate_tokens,
     get_model_clients,
+    is_abstention_response,
 )
 from src.rag_engine.pipeline import ABSTAIN_MESSAGE
-from src.rag_engine.usage import record_usage
+from src.rag_engine.usage import check_budget_before_call, record_usage
 from src.targets.base import (
     ExternalEvalMetrics,
     ExternalFailureCategory,
@@ -47,6 +47,7 @@ from src.targets.base import (
     TargetProfile,
     TargetQueryHit,
     build_safe_fts_query,
+    compute_external_ndcg_at_k,
     load_flexible_dataset,
     percentile,
     split_stratified_dev_holdout,
@@ -240,6 +241,7 @@ def aggregate_external_traces(
     hit_rate = sum(1 for t in pos_traces if t.hit_success) / max(1, len(pos_traces))
     term_cov = sum(t.term_coverage for t in pos_traces) / max(1, len(pos_traces))
     mrr = sum(t.mrr for t in pos_traces) / max(1, len(pos_traces))
+    ndcg_at_k = sum(t.ndcg_at_k for t in pos_traces) / max(1, len(pos_traces))
     fp_rate = sum(1 for t in neg_traces if t.false_positive) / max(1, len(neg_traces))
     abstain_acc = 1.0 - fp_rate
 
@@ -290,6 +292,7 @@ def aggregate_external_traces(
         hit_rate=round(hit_rate, 4),
         term_coverage=round(term_cov, 4),
         mrr=round(mrr, 4),
+        ndcg_at_k=round(ndcg_at_k, 4),
         abstain_accuracy=round(abstain_acc, 4),
         false_positive_rate=round(fp_rate, 4),
         faithfulness=mean_faith,
@@ -506,21 +509,105 @@ class SqliteHybridTarget(ExternalTargetAdapter):
         return holdout
 
     def sample_corpus_docs(self, limit: int = 24) -> list[CorpusDocument]:
-        """Read-only sample of corpus documents for Blind Examiner Holdout generation."""
+        """Deterministic stratified + equidistant full-DB sampling for Blind Examiner Holdout."""
         if not self.db_path.exists():
             return []
         from src.evaluator.holdout_generator import CorpusDocument
+
+        cap = max(1, int(limit))
         conn = self._open_ro()
         try:
-            rows = conn.execute(
+            meta_rows = conn.execute(
                 """
+                SELECT rowid, COALESCE(NULLIF(TRIM(doc_type), ''), 'doc') AS dtype
+                FROM documents
+                WHERE namespace = ? AND TRIM(COALESCE(content, '')) != ''
+                ORDER BY rowid
+                """,
+                (self.namespace,),
+            ).fetchall()
+            if not meta_rows:
+                return []
+
+            if len(meta_rows) <= cap:
+                selected_rowids = [int(r[0]) for r in meta_rows]
+            else:
+                strata: dict[str, list[int]] = {}
+                for rowid, dtype in meta_rows:
+                    strata.setdefault(str(dtype), []).append(int(rowid))
+
+                types_sorted = sorted(strata.keys())
+                total_docs = len(meta_rows)
+                # Allocate quotas across doc_type strata proportionally (at least 1 when cap allows)
+                quotas: dict[str, int] = {t: 0 for t in types_sorted}
+                if cap >= len(types_sorted):
+                    for t in types_sorted:
+                        quotas[t] = 1
+                    remaining = cap - len(types_sorted)
+                else:
+                    # Pick most populous strata deterministically when limit < number of strata
+                    by_size = sorted(types_sorted, key=lambda t: (-len(strata[t]), t))
+                    for t in by_size[:cap]:
+                        quotas[t] = 1
+                    remaining = 0
+
+                if remaining > 0:
+                    remainders: list[tuple[float, str]] = []
+                    for t in types_sorted:
+                        spare = len(strata[t]) - quotas[t]
+                        if spare <= 0:
+                            continue
+                        exact = (len(strata[t]) / total_docs) * remaining
+                        add = min(spare, int(exact))
+                        quotas[t] += add
+                        remainders.append((exact - add, t))
+                    left = cap - sum(quotas.values())
+                    for _, t in sorted(remainders, key=lambda x: (-x[0], x[1])):
+                        if left <= 0:
+                            break
+                        if quotas[t] < len(strata[t]):
+                            quotas[t] += 1
+                            left -= 1
+                    # Final fill if rounding left unused slots
+                    while left > 0:
+                        progressed = False
+                        for t in types_sorted:
+                            if quotas[t] < len(strata[t]) and left > 0:
+                                quotas[t] += 1
+                                left -= 1
+                                progressed = True
+                        if not progressed:
+                            break
+
+                selected_rowids = []
+                for t in types_sorted:
+                    q = quotas[t]
+                    group = strata[t]
+                    if q <= 0:
+                        continue
+                    if q >= len(group):
+                        selected_rowids.extend(group)
+                    elif q == 1:
+                        selected_rowids.append(group[len(group) // 2])
+                    else:
+                        m = len(group)
+                        picked_indices: list[int] = []
+                        for i in range(q):
+                            idx = round(i * (m - 1) / (q - 1))
+                            if idx not in picked_indices:
+                                picked_indices.append(idx)
+                        selected_rowids.extend(group[idx] for idx in picked_indices)
+                selected_rowids.sort()
+
+            placeholders = ",".join("?" for _ in selected_rowids)
+            rows = conn.execute(
+                f"""
                 SELECT id, doc_type, title, content
                 FROM documents
-                WHERE namespace = ?
+                WHERE rowid IN ({placeholders})
                 ORDER BY rowid
-                LIMIT ?
                 """,
-                (self.namespace, max(1, int(limit))),
+                tuple(selected_rowids),
             ).fetchall()
             docs: list[CorpusDocument] = []
             for row in rows:
@@ -554,6 +641,8 @@ class SqliteHybridTarget(ExternalTargetAdapter):
                     missing.append(q)
 
         if missing:
+            est_tok = sum(estimate_tokens(q) for q in missing)
+            check_budget_before_call("embedding", estimated_prompt_tokens=est_tok)
             embed_url = validate_target_url(f"{self.embedding_base_url}/embeddings")
             t0 = time.perf_counter()
             resp = httpx.post(
@@ -567,7 +656,6 @@ class SqliteHybridTarget(ExternalTargetAdapter):
                 follow_redirects=False,
             )
             resp.raise_for_status()
-            est_tok = sum(estimate_tokens(q) for q in missing)
             usage_obj = resp.json().get("usage") or {}
             used_tok = int(usage_obj.get("prompt_tokens") or est_tok)
             is_local = (
@@ -718,7 +806,9 @@ class SqliteHybridTarget(ExternalTargetAdapter):
                 else:
                     gen = self.clients.generate_answer(sample.query, [h.content for h in hits])
                     answer_text = gen.text
-                    abstained = answer_text.startswith(ABSTAIN_PREFIX)
+                    abstained = is_abstention_response(answer_text)
+
+            ndcg_val = compute_external_ndcg_at_k(sample, hits)
 
             if sample.category == "positive":
                 blob = " ".join(f"{h.title} {h.content}".lower() for h in hits)
@@ -761,6 +851,7 @@ class SqliteHybridTarget(ExternalTargetAdapter):
                         term_coverage=round(cov, 4),
                         hit_success=hit_ok,
                         mrr=round(mrr, 4),
+                        ndcg_at_k=ndcg_val,
                         false_positive=False,
                         top_raw_vector_score=top_raw.vector_score if top_raw else 0.0,
                         top_raw_doc_id=top_raw.doc_id if top_raw else "",
@@ -787,6 +878,7 @@ class SqliteHybridTarget(ExternalTargetAdapter):
                         term_coverage=0.0 if is_fp else 1.0,
                         hit_success=not is_fp,
                         mrr=0.0 if is_fp else 1.0,
+                        ndcg_at_k=ndcg_val,
                         false_positive=is_fp,
                         top_raw_vector_score=top_raw.vector_score if top_raw else 0.0,
                         top_raw_doc_id=top_raw.doc_id if top_raw else "",
