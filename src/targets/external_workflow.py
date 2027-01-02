@@ -1466,6 +1466,8 @@ def build_external_target_workflow(
         approved = bool(decision.get("approved", False))
         apply_mode = str(decision.get("apply_mode", "config_file"))
         reviewer = str(decision.get("reviewer", "reviewer"))
+        raw_idem = decision.get("idempotency_key")
+        idempotency_key = str(raw_idem).strip() if raw_idem else None
 
         apply_res_dict: dict[str, Any] | None = None
         published_path: str | None = None
@@ -1480,6 +1482,7 @@ def build_external_target_workflow(
                 apply_mode=apply_mode,
                 thread_id=state["thread_id"],
                 reviewer=reviewer,
+                idempotency_key=idempotency_key,
             )
             apply_res_dict = apply_res.model_dump(mode="json")
             published_path = apply_res.destination

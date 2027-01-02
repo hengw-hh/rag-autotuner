@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import atexit
+import gc
+import hashlib
 import json
 import os
+import shutil
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -118,6 +121,8 @@ class DualIndexStore:
 
         self._chunks_by_profile: dict[IndexProfile, list[ChunkRecord]] = {}
         self._bm25_by_profile: dict[IndexProfile, BM25Okapi] = {}
+        self._manifest_by_profile: dict[IndexProfile, dict[str, Any]] = {}
+        self._vector_dim_by_profile: dict[IndexProfile, int] = {}
         self._raw_docs: dict[str, str] = {}
         self._closed = False
 
@@ -126,6 +131,76 @@ class DualIndexStore:
 
     def _meta_path(self, profile: IndexProfile) -> Path:
         return self.storage_dir / f"{profile}_chunks.json"
+
+    def _manifest_path(self, profile: IndexProfile) -> Path:
+        return self.storage_dir / f"{profile}_manifest.json"
+
+    def _compute_docs_sha256(self) -> str:
+        hasher = hashlib.sha256()
+        for doc_id, text in sorted(self._raw_docs.items()):
+            hasher.update(doc_id.encode("utf-8"))
+            hasher.update(b"\x00")
+            hasher.update(hashlib.sha256(text.encode("utf-8")).digest())
+            hasher.update(b"\n")
+        return hasher.hexdigest()
+
+    def _resolved_embedding_model_label(self) -> str:
+        return (
+            "deterministic-mock-256d"
+            if self.clients.mock_mode
+            else str(self.clients.embedding_model)
+        )
+
+    def _expected_manifest_fields(self, profile: IndexProfile) -> dict[str, Any]:
+        return {
+            "profile": profile,
+            "mock_mode": bool(self.clients.mock_mode),
+            "embedding_model": self._resolved_embedding_model_label(),
+            "chunk_spec": dict(PROFILE_SPECS[profile]),
+            "docs_sha256": self._compute_docs_sha256(),
+        }
+
+    def _get_collection_vector_dim(self, collection_name: str) -> int | None:
+        try:
+            info = self._qdrant.get_collection(collection_name)
+            vectors_cfg = info.config.params.vectors
+            if hasattr(vectors_cfg, "size"):
+                return int(vectors_cfg.size)
+            if isinstance(vectors_cfg, dict):
+                first = next(iter(vectors_cfg.values()), None)
+                if first is not None and hasattr(first, "size"):
+                    return int(first.size)
+        except Exception:
+            return None
+        return None
+
+    def _manifest_is_valid(
+        self,
+        profile: IndexProfile,
+        collection_name: str,
+        manifest: dict[str, Any],
+    ) -> bool:
+        expected = self._expected_manifest_fields(profile)
+        for key, exp_val in expected.items():
+            if manifest.get(key) != exp_val:
+                return False
+
+        raw_dim = manifest.get("vector_dim")
+        if not isinstance(raw_dim, int) or raw_dim <= 0:
+            return False
+
+        collection_dim = self._get_collection_vector_dim(collection_name)
+        if collection_dim is not None and collection_dim != raw_dim:
+            return False
+
+        if self.clients.mock_mode and raw_dim != EMBEDDING_DIM:
+            return False
+
+        client_dim = getattr(self.clients, "embedding_dim", None)
+        if isinstance(client_dim, int) and client_dim > 0 and raw_dim != client_dim:
+            return False
+
+        return True
 
     def _load_raw_docs(self) -> dict[str, str]:
         docs: dict[str, str] = {}
@@ -143,16 +218,31 @@ class DualIndexStore:
     def _ensure_profile(self, profile: IndexProfile, force_rebuild: bool = False) -> None:
         collection_name = f"rag_{profile}"
         meta_path = self._meta_path(profile)
+        manifest_path = self._manifest_path(profile)
 
         collection_exists = self._qdrant.collection_exists(collection_name)
-        if not force_rebuild and collection_exists and meta_path.exists():
-            cached = json.loads(meta_path.read_text(encoding="utf-8"))
-            records = [ChunkRecord(**item) for item in cached]
-            if records:
-                self._chunks_by_profile[profile] = records
-                tokenized = [tokenize_for_bm25(r.content) or ["empty"] for r in records]
-                self._bm25_by_profile[profile] = BM25Okapi(tokenized)
-                return
+        if (
+            not force_rebuild
+            and collection_exists
+            and meta_path.exists()
+            and manifest_path.exists()
+        ):
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                manifest = None
+            if isinstance(manifest, dict) and self._manifest_is_valid(
+                profile, collection_name, manifest
+            ):
+                cached = json.loads(meta_path.read_text(encoding="utf-8"))
+                records = [ChunkRecord(**item) for item in cached]
+                if records:
+                    self._chunks_by_profile[profile] = records
+                    self._manifest_by_profile[profile] = manifest
+                    self._vector_dim_by_profile[profile] = int(manifest["vector_dim"])
+                    tokenized = [tokenize_for_bm25(r.content) or ["empty"] for r in records]
+                    self._bm25_by_profile[profile] = BM25Okapi(tokenized)
+                    return
 
         records: list[ChunkRecord] = []
         point_id = 1
@@ -179,6 +269,15 @@ class DualIndexStore:
         if self._qdrant.collection_exists(collection_name):
             self._qdrant.delete_collection(collection_name)
 
+        # On Windows, QdrantLocal.delete_collection can leave stale SQLite files locked
+        # until the client is closed; close, purge the collection directory, and reopen.
+        col_dir = self.storage_dir / "collection" / collection_name
+        if col_dir.exists():
+            self._qdrant.close()
+            gc.collect()
+            shutil.rmtree(col_dir, ignore_errors=True)
+            self._qdrant = QdrantClient(path=str(self.storage_dir))
+
         self._qdrant.create_collection(
             collection_name=collection_name,
             vectors_config=VectorParams(size=vector_dim, distance=Distance.COSINE),
@@ -203,13 +302,38 @@ class DualIndexStore:
         if points:
             self._qdrant.upsert(collection_name=collection_name, points=points)
 
+        manifest = {
+            **self._expected_manifest_fields(profile),
+            "vector_dim": int(vector_dim),
+            "chunk_count": len(records),
+        }
         meta_path.write_text(
             json.dumps([rec.__dict__ for rec in records], ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
         self._chunks_by_profile[profile] = records
+        self._manifest_by_profile[profile] = manifest
+        self._vector_dim_by_profile[profile] = int(vector_dim)
         tokenized = [tokenize_for_bm25(r.content) or ["empty"] for r in records]
         self._bm25_by_profile[profile] = BM25Okapi(tokenized)
+
+    def get_vector_dim(self, profile: IndexProfile = "chunk_512") -> int:
+        """Return the actual indexed vector dimension for the given profile."""
+        if profile in self._vector_dim_by_profile:
+            return self._vector_dim_by_profile[profile]
+        manifest = self._manifest_by_profile.get(profile)
+        if manifest and isinstance(manifest.get("vector_dim"), int):
+            return int(manifest["vector_dim"])
+        col_dim = self._get_collection_vector_dim(f"rag_{profile}")
+        return col_dim if col_dim is not None else EMBEDDING_DIM
+
+    def get_manifest(self, profile: IndexProfile = "chunk_512") -> dict[str, Any]:
+        """Return the persisted manifest metadata for the given profile."""
+        return dict(self._manifest_by_profile.get(profile, {}))
 
     def get_chunks(self, profile: IndexProfile) -> list[ChunkRecord]:
         return list(self._chunks_by_profile[profile])
@@ -281,7 +405,7 @@ class DualIndexStore:
                     pass
 
 
-_STORE_CACHE: dict[tuple[str, str, bool], DualIndexStore] = {}
+_STORE_CACHE: dict[tuple[str, str, bool, str], DualIndexStore] = {}
 _CACHE_LOCK = threading.Lock()
 
 
@@ -290,12 +414,13 @@ def get_index_store(
     storage_dir: Path = DEFAULT_STORAGE_DIR,
     clients: ModelClients | None = None,
 ) -> DualIndexStore:
-    """Thread-safe singleton cache per (docs_dir, storage_dir, mock_mode) to avoid Qdrant locks."""
+    """Thread-safe singleton cache per (docs_dir, storage_dir, mock_mode, embedding_model)."""
     resolved_clients = clients or get_model_clients()
     key = (
         str(Path(docs_dir).resolve()),
         str(Path(storage_dir).resolve()),
         resolved_clients.mock_mode,
+        "mock" if resolved_clients.mock_mode else str(resolved_clients.embedding_model),
     )
     with _CACHE_LOCK:
         if key not in _STORE_CACHE:

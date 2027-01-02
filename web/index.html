@@ -1355,36 +1355,60 @@
       const reviewer = document.getElementById("reviewerInput").value.trim() || "web-reviewer";
       const modeSel = document.getElementById("applyModeSelect");
       const apply_mode = modeSel.classList.contains("hidden") ? "config_file" : modeSel.value;
+      const idempotencyKey = `${currentThreadId}:${approved ? "approve" : "reject"}:${apply_mode}`;
 
-      const res = await fetch(`/runs/${currentThreadId}/approve`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ approved, reviewer, apply_mode }),
-      });
-      const data = await res.json();
-      markStage("human_approval", "done");
-      markStage("publish_config", "done");
-      setStatus(data.status);
-      document.getElementById("approvalBanner").classList.remove("visible");
-      const summary = data.apply_result
-        ? data.apply_result.summary
-        : (approved ? `Published ${data.published_config_path}` : "Rejected — rolled back to baseline");
-      appendLog("publish_config", `${approved ? "APPROVED" : "REJECTED"} by ${reviewer}: ${summary}`);
-      if (data.report) {
-        currentReportPayload = {
-          ...currentReportPayload,
-          status: data.status,
-          report: data.report,
-          usage: data.usage || currentReportPayload.usage,
-          apply_result: data.apply_result,
-        };
-        renderReport(currentReportPayload);
+      try {
+        const res = await fetch(`/runs/${currentThreadId}/approve`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": idempotencyKey,
+          },
+          body: JSON.stringify({ approved, reviewer, apply_mode, idempotency_key: idempotencyKey }),
+        });
+        let data = {};
+        try {
+          data = await res.json();
+        } catch (_parseErr) {
+          data = {};
+        }
+        if (!res.ok) {
+          const errMsg = data.detail || res.statusText || `HTTP ${res.status}`;
+          appendLog("human_approval", `审批提交失败 (${res.status}): ${errMsg}`);
+          const desc = document.getElementById("approvalDesc");
+          if (desc) {
+            desc.textContent = `审批失败 (${res.status}): ${errMsg}。当前仍处于待审批状态，请检查后重试。`;
+            desc.style.color = "var(--red)";
+          }
+          return;
+        }
+        markStage("human_approval", "done");
+        markStage("publish_config", "done");
+        setStatus(data.status);
+        document.getElementById("approvalBanner").classList.remove("visible");
+        const summary = data.apply_result
+          ? data.apply_result.summary
+          : (approved ? `Published ${data.published_config_path}` : "Rejected — rolled back to baseline");
+        appendLog("publish_config", `${approved ? "APPROVED" : "REJECTED"} by ${reviewer}: ${summary}`);
+        if (data.report) {
+          currentReportPayload = {
+            ...currentReportPayload,
+            status: data.status,
+            report: data.report,
+            usage: data.usage || currentReportPayload.usage,
+            apply_result: data.apply_result,
+          };
+          renderReport(currentReportPayload);
+        }
+        await loadTargets(true);
+        await loadRunHistory();
+        await loadAuditLogs();
+      } catch (err) {
+        appendLog("human_approval", `审批请求异常: ${err && err.message ? err.message : String(err)}`);
+      } finally {
+        document.getElementById("approveBtn").disabled = false;
+        document.getElementById("rejectBtn").disabled = false;
       }
-      await loadTargets(true);
-      await loadRunHistory();
-      await loadAuditLogs();
-      document.getElementById("approveBtn").disabled = false;
-      document.getElementById("rejectBtn").disabled = false;
     }
 
     async function loadAuditLogs() {

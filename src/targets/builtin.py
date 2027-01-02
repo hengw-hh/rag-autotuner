@@ -73,16 +73,24 @@ class BuiltInQdrantTarget:
                 ),
             },
         ]
+        manifest = store.get_manifest("chunk_512")
+        resolved_model = str(
+            manifest.get("embedding_model")
+            or (
+                "deterministic-mock-256d"
+                if self.pipeline.clients.mock_mode
+                else self.pipeline.clients.embedding_model
+            )
+        )
+        resolved_dim = store.get_vector_dim("chunk_512")
         return TargetHealth(
             target_id=self.profile.target_id,
             name=self.profile.name,
             kind=self.profile.kind,
             available=True,
             document_count=doc_count,
-            embedding_model="deterministic-mock-256d"
-            if is_mock_mode()
-            else self.pipeline.clients.embedding_model,
-            embedding_dim=256 if is_mock_mode() else 1536,
+            embedding_model=resolved_model,
+            embedding_dim=resolved_dim,
             dev_count=dev_n,
             holdout_count=hold_n,
             publish_destination=str(self.output_config_path),

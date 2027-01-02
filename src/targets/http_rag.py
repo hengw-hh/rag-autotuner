@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -75,18 +76,27 @@ class HttpRagTarget(ExternalTargetAdapter):
             else None
         )
         self._cached_param_space: ParamSpace | None = None
-        self.webhook_secret = (
-            str(s.get("webhook_secret") or os.getenv("WEBHOOK_SIGNING_SECRET", "")).strip() or None
+        secret_env = str(s.get("webhook_secret_env", "")).strip()
+        resolved_webhook_secret = (
+            str(s.get("webhook_secret") or "").strip()
+            or (os.getenv(secret_env, "").strip() if secret_env else "")
+            or os.getenv("WEBHOOK_SIGNING_SECRET", "").strip()
         )
+        self.webhook_secret = resolved_webhook_secret or None
         self.dataset_path = Path(str(s["dataset_path"]))
         self.publish_config_path = Path(
             str(s.get("publish_config_path", f"configs/targets/{profile.target_id}.tuned.json"))
         )
         self.timeout_sec = float(s.get("timeout_sec", 30.0))
         self.headers: dict[str, str] = {"Content-Type": "application/json"}
-        if s.get("api_key"):
+        api_key_env = str(s.get("api_key_env", "")).strip()
+        resolved_api_key = (
+            str(s.get("api_key") or "").strip()
+            or (os.getenv(api_key_env, "").strip() if api_key_env else "")
+        )
+        if resolved_api_key:
             header_name = str(s.get("api_key_header", "Authorization"))
-            val = str(s["api_key"])
+            val = resolved_api_key
             if header_name.lower() == "authorization" and not val.lower().startswith("bearer "):
                 val = f"Bearer {val}"
             self.headers[header_name] = val
@@ -160,6 +170,7 @@ class HttpRagTarget(ExternalTargetAdapter):
         content: bytes | None = None,
         headers: dict[str, str] | None = None,
     ) -> httpx.Response:
+        validated_url = validate_target_url(url)
         req_headers = headers if headers is not None else self.headers
         kwargs: dict[str, Any] = {"headers": req_headers}
         if content is not None:
@@ -167,9 +178,9 @@ class HttpRagTarget(ExternalTargetAdapter):
         elif json_body is not None:
             kwargs["json"] = json_body
         if self._client is not None:
-            return self._client.request(method, url, **kwargs)
-        with httpx.Client(timeout=self.timeout_sec) as client:
-            return client.request(method, url, **kwargs)
+            return self._client.request(method, validated_url, follow_redirects=False, **kwargs)
+        with httpx.Client(timeout=self.timeout_sec, follow_redirects=False) as client:
+            return client.request(method, validated_url, **kwargs)
 
     def inspect(self) -> TargetHealth:
         ds_exists = self.dataset_path.exists()
@@ -480,6 +491,7 @@ class HttpRagTarget(ExternalTargetAdapter):
         apply_mode: str = "config_file",
         thread_id: str = "",
         reviewer: str = "",
+        idempotency_key: str | None = None,
     ) -> TargetApplyResult:
         payload = {
             "target_id": self.profile.target_id,
@@ -499,6 +511,12 @@ class HttpRagTarget(ExternalTargetAdapter):
                 payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
             ).encode("utf-8")
             req_headers = dict(self.headers)
+            resolved_idem = (
+                (idempotency_key or "").strip()
+                or (f"{thread_id}:apply" if thread_id else "")
+                or hashlib.sha256(raw_bytes).hexdigest()[:16]
+            )
+            req_headers["X-Idempotency-Key"] = resolved_idem
             if self.webhook_secret:
                 req_headers.update(sign_webhook_payload(raw_bytes, self.webhook_secret))
             resp = self._request("POST", self.apply_url, content=raw_bytes, headers=req_headers)

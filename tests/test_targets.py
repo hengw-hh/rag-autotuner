@@ -189,7 +189,11 @@ def test_external_config_validation_and_fts_query() -> None:
         ExternalSearchConfig(vector_weight=0.8, text_weight=0.5)
 
 
-def test_unified_sqlite_target_langgraph_hitl_and_auto_apply(tmp_path: Path) -> None:
+def test_unified_sqlite_target_langgraph_hitl_and_auto_apply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALLOW_JS_SOURCE_PATCH", "true")
     db_path = tmp_path / "rag.sqlite"
     ds_path = tmp_path / "eval.jsonl"
     js_path = tmp_path / "rag-store.mjs"

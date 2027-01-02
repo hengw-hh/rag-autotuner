@@ -86,6 +86,7 @@ class EvaluationRunner:
                 context_blocks=[c.content for c in out.retrieved_chunks],
                 is_unanswerable=sample.is_unanswerable,
                 abstained=out.abstained,
+                expected_answer=sample.expected_answer,
             )
             for sample, out in zip(samples, pipeline_outputs, strict=True)
         ]

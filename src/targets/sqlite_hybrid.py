@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 import httpx
 import numpy as np
 
+from src.api.security import validate_target_url
 from src.evaluator.judge import FaithfulnessJudge, JudgeItem
 
 if TYPE_CHECKING:
@@ -332,16 +333,23 @@ class SqliteHybridTarget(ExternalTargetAdapter):
         self.db_path = Path(str(s["db_path"]))
         self.dataset_path = Path(str(s["dataset_path"]))
         self.namespace = str(s.get("namespace", "canon"))
-        self.embedding_base_url = str(s.get("embedding_base_url", DEFAULT_OLLAMA_BASE_URL)).rstrip(
-            "/"
-        )
+        self.mock_embed = mock_embed or bool(s.get("mock_embed", False))
+        raw_emb_url = str(s.get("embedding_base_url", DEFAULT_OLLAMA_BASE_URL)).rstrip("/")
+        if s.get("embedding_base_url") or not self.mock_embed:
+            raw_emb_url = validate_target_url(raw_emb_url).rstrip("/")
+        self.embedding_base_url = raw_emb_url
         self.embedding_model = str(s.get("embedding_model", "bge-m3"))
-        self.embedding_api_key = str(s.get("embedding_api_key", "ollama"))
+        emb_key_env = str(s.get("embedding_api_key_env", "")).strip()
+        resolved_emb_key = (
+            str(s.get("embedding_api_key") or "").strip()
+            or (os.getenv(emb_key_env, "").strip() if emb_key_env else "")
+            or "ollama"
+        )
+        self.embedding_api_key = resolved_emb_key
         self.publish_config_path = Path(
             str(s.get("publish_config_path", f"configs/targets/{profile.target_id}.tuned.json"))
         )
         self.js_source_path = Path(str(s["js_source_path"])) if s.get("js_source_path") else None
-        self.mock_embed = mock_embed or bool(s.get("mock_embed", False))
         self.generate_answers = bool(s.get("generate_answers", False))
         self.clients = clients or get_model_clients()
         self.judge = FaithfulnessJudge(clients=self.clients)
@@ -450,12 +458,14 @@ class SqliteHybridTarget(ExternalTargetAdapter):
         if not self.mock_embed:
             try:
                 if "11434" in self.embedding_base_url:
-                    resp = httpx.get(DEFAULT_OLLAMA_TAGS_URL, timeout=2.5)
+                    probe_url = validate_target_url(DEFAULT_OLLAMA_TAGS_URL)
+                    resp = httpx.get(probe_url, timeout=2.5, follow_redirects=False)
                     if resp.status_code == 200:
                         ollama_ok = True
                         models = [m.get("name", "") for m in resp.json().get("models", [])]
                 else:
-                    resp = httpx.get(f"{self.embedding_base_url}/models", timeout=2.5)
+                    probe_url = validate_target_url(f"{self.embedding_base_url}/models")
+                    resp = httpx.get(probe_url, timeout=2.5, follow_redirects=False)
                     ollama_ok = resp.status_code < 500
             except Exception:
                 ollama_ok = False
@@ -544,15 +554,17 @@ class SqliteHybridTarget(ExternalTargetAdapter):
                     missing.append(q)
 
         if missing:
+            embed_url = validate_target_url(f"{self.embedding_base_url}/embeddings")
             t0 = time.perf_counter()
             resp = httpx.post(
-                f"{self.embedding_base_url}/embeddings",
+                embed_url,
                 headers={
                     "Content-Type": "application/json",
                     "Authorization": f"Bearer {self.embedding_api_key}",
                 },
                 json={"model": self.embedding_model, "input": missing},
                 timeout=90.0,
+                follow_redirects=False,
             )
             resp.raise_for_status()
             est_tok = sum(estimate_tokens(q) for q in missing)
@@ -864,6 +876,7 @@ class SqliteHybridTarget(ExternalTargetAdapter):
         apply_mode: str = "config_file",
         thread_id: str = "",
         reviewer: str = "",
+        idempotency_key: str | None = None,
     ) -> TargetApplyResult:
         """Write tuned JSON config (and optionally patch JS source with automatic .bak backup)."""
         self.publish_config_path.parent.mkdir(parents=True, exist_ok=True)

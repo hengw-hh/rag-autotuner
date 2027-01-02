@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -31,7 +32,9 @@ from tenacity import (
     wait_exponential,
 )
 
-from src.rag_engine.usage import record_usage
+from src.rag_engine.usage import record_judge_parse_error, record_usage
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -304,6 +307,7 @@ class ModelClients:
         self.openai_base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
         self.openai_api_key = os.getenv("OPENAI_API_KEY", "")
         self.llm_model = os.getenv("LLM_MODEL", "gpt-4o-mini")
+        self.judge_llm_model = os.getenv("JUDGE_LLM_MODEL", "").strip() or self.llm_model
         self.examiner_llm_model = os.getenv("EXAMINER_LLM_MODEL", "").strip() or self.llm_model
         self.embedding_model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
         self.rerank_base_url = os.getenv("RERANK_BASE_URL", self.openai_base_url)
@@ -332,6 +336,7 @@ class ModelClients:
         self._client_lock = threading.Lock()
         self._sync_openai: OpenAI | None = None
         self._async_openai: AsyncOpenAI | None = None
+        self.judge_parse_errors: int = 0
 
     def _run_with_retry(self, fn: Callable[[], T]) -> T:
         retrying = Retrying(
@@ -602,6 +607,28 @@ class ModelClients:
                 selected.append(line)
         return "Based on the enterprise documentation: " + " ".join(selected)
 
+    @staticmethod
+    def _parse_judge_json(raw: str, *, has_expected_answer: bool) -> float:
+        cleaned = (raw or "").strip()
+        if cleaned.startswith("```"):
+            lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
+            cleaned = "\n".join(lines).strip()
+        parsed = json.loads(cleaned)
+        if not isinstance(parsed, dict) or "faithfulness" not in parsed:
+            raise ValueError("Missing 'faithfulness' key in judge JSON")
+        faith = float(parsed["faithfulness"])
+        if math.isnan(faith) or math.isinf(faith):
+            raise ValueError("Non-finite faithfulness score")
+        faith = max(0.0, min(1.0, faith))
+
+        if has_expected_answer and "answer_correctness" in parsed:
+            corr = float(parsed["answer_correctness"])
+            if math.isnan(corr) or math.isinf(corr):
+                raise ValueError("Non-finite answer_correctness score")
+            corr = max(0.0, min(1.0, corr))
+            return max(0.0, min(1.0, (0.5 * faith) + (0.5 * corr)))
+        return faith
+
     async def judge_faithfulness(
         self,
         query: str,
@@ -609,11 +636,17 @@ class ModelClients:
         context_blocks: list[str],
         is_unanswerable: bool = False,
         abstained: bool = False,
+        expected_answer: str | None = None,
     ) -> float:
-        """Asynchronously score answer faithfulness in [0.0, 1.0]."""
+        """Asynchronously score answer faithfulness (and expected_answer coverage in live mode)."""
         context_text = "\n\n".join(context_blocks)
+        expected_text = (expected_answer or "").strip()
         est_prompt = (
-            65 + estimate_tokens(query) + estimate_tokens(context_text) + estimate_tokens(answer)
+            65
+            + estimate_tokens(query)
+            + estimate_tokens(context_text)
+            + estimate_tokens(answer)
+            + estimate_tokens(expected_text)
         )
         if self.mock_mode:
             record_usage(
@@ -631,34 +664,94 @@ class ModelClients:
                 abstained=abstained,
             )
 
+        # Deterministic abstention gate BEFORE calling judge LLM:
+        # prevents empty-context refusals on unanswerable queries from being mis-scored.
+        if is_unanswerable:
+            return 1.0 if abstained else 0.0
+        if abstained:
+            return 0.0
+        if not context_blocks or not answer.strip():
+            return 0.0
+
         client = self._get_async_openai()
-        prompt = (
-            "Rate how faithfully the Answer is supported by the Context on a 0.0 to 1.0 scale. "
-            'Return strictly JSON: {"faithfulness": <float>}.\n\n'
-            f"Query: {query}\nContext:\n{context_text}\nAnswer:\n{answer}"
-        )
-        resp = await self._arun_with_retry(
-            lambda: client.chat.completions.create(
-                model=self.llm_model,
-                temperature=0.0,
-                response_format={"type": "json_object"},
-                messages=[{"role": "user", "content": prompt}],
+        has_expected = bool(expected_text)
+        if has_expected:
+            prompt = (
+                "You are an independent RAG evaluation judge. Evaluate the Answer on two "
+                "dimensions in [0.0, 1.0]:\n"
+                "1) faithfulness: Decompose the Answer into factual claims and verify what "
+                "fraction are strictly supported by the retrieved Context.\n"
+                "2) answer_correctness: Verify whether the Answer actually answers the Query "
+                "and covers the key facts, commands, or values in Expected Answer. An answer "
+                "that is faithful to unrelated Context but misses the Question MUST receive a "
+                "low answer_correctness score.\n"
+                'Return strictly JSON: {"supported_claims": <int>, "total_claims": <int>, '
+                '"faithfulness": <float>, "answer_correctness": <float>, "reason": <str>}.\n\n'
+                f"Query: {query}\n"
+                f"Expected Answer: {expected_text}\n"
+                f"Context:\n{context_text}\n"
+                f"Answer:\n{answer}"
             )
-        )
-        raw = resp.choices[0].message.content or "{}"
-        usage = resp.usage
-        record_usage(
-            "faithfulness_judge",
-            calls=1,
-            prompt_tokens=usage.prompt_tokens if usage else est_prompt,
-            completion_tokens=usage.completion_tokens if usage else estimate_tokens(raw),
-            is_local=self._is_local_url(self.openai_base_url),
-        )
-        try:
-            score = float(json.loads(raw).get("faithfulness", 0.5))
-        except (ValueError, TypeError, json.JSONDecodeError):
-            score = 0.5
-        return max(0.0, min(1.0, score))
+        else:
+            prompt = (
+                "You are an independent RAG evaluation judge. Decompose the Answer into factual "
+                "claims and rate what fraction are strictly supported by the Context on a "
+                "0.0 to 1.0 scale.\n"
+                'Return strictly JSON: {"supported_claims": <int>, "total_claims": <int>, '
+                '"faithfulness": <float>, "reason": <str>}.\n\n'
+                f"Query: {query}\nContext:\n{context_text}\nAnswer:\n{answer}"
+            )
+
+        messages: list[dict[str, str]] = [{"role": "user", "content": prompt}]
+        for attempt in range(2):
+            resp = await self._arun_with_retry(
+                lambda msgs=messages: client.chat.completions.create(
+                    model=self.judge_llm_model,
+                    temperature=0.0,
+                    response_format={"type": "json_object"},
+                    messages=msgs,
+                )
+            )
+            raw = resp.choices[0].message.content or ""
+            usage = resp.usage
+            record_usage(
+                "faithfulness_judge",
+                calls=1,
+                prompt_tokens=usage.prompt_tokens if usage else est_prompt,
+                completion_tokens=usage.completion_tokens if usage else estimate_tokens(raw),
+                is_local=self._is_local_url(self.openai_base_url),
+            )
+            try:
+                return self._parse_judge_json(raw, has_expected_answer=has_expected)
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                with self._client_lock:
+                    self.judge_parse_errors += 1
+                record_judge_parse_error(1)
+                logger.warning(
+                    "Judge JSON parse failure (attempt %d/2, model=%s): %s; raw=%r",
+                    attempt + 1,
+                    self.judge_llm_model,
+                    exc,
+                    raw[:200],
+                )
+                if attempt == 0:
+                    repair_keys = (
+                        '{"faithfulness": <float>, "answer_correctness": <float>, "reason": <str>}'
+                        if has_expected
+                        else '{"faithfulness": <float>, "reason": <str>}'
+                    )
+                    messages = [
+                        {"role": "user", "content": prompt},
+                        {"role": "assistant", "content": raw},
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your previous output was not valid JSON with required numeric "
+                                f"fields. Return ONLY raw JSON matching {repair_keys}."
+                            ),
+                        },
+                    ]
+        return 0.0
 
     @staticmethod
     def _mock_judge_faithfulness(

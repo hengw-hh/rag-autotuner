@@ -315,9 +315,27 @@ def test_optional_api_auth_enforcement(
             encoding="utf-8",
         )
 
-        # Read-only health endpoint remains open
+        # Read-only health & static dashboard remain open; business APIs require auth
         assert client.get("/health").status_code == 200
-        assert client.get("/audit-logs").status_code == 200
+        assert client.get("/").status_code == 200
+        assert client.get("/audit-logs").status_code == 401
+        assert client.get("/targets").status_code == 401
+        assert client.get("/runs").status_code == 401
+        assert (
+            client.post(
+                "/targets/builtin-enterprise/query",
+                json={"query": "ERR_GW_4291"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.get("/audit-logs", headers={"X-API-Key": "test-api-token"}).status_code
+            == 200
+        )
+        assert (
+            client.get("/targets", headers={"Authorization": "Bearer test-api-token"}).status_code
+            == 200
+        )
 
         target_payload = {
             "target_id": "auth-http-rag",
@@ -357,14 +375,20 @@ def test_optional_api_auth_enforcement(
         )
         assert reg_ok.status_code == 200
 
-        # Valid X-API-Key header succeeds
+        # Valid X-API-Key header succeeds; SSE stream also enforces auth
         run_ok = client.post(
             "/runs",
             json={"max_rounds": 1, "thread_id": "auth-run-1"},
             headers={"X-API-Key": "test-api-token"},
         )
         assert run_ok.status_code == 200
-        with client.stream("GET", "/runs/auth-run-1/stream") as sse:
+        assert client.get("/runs/auth-run-1/stream").status_code == 401
+        with client.stream(
+            "GET",
+            "/runs/auth-run-1/stream",
+            headers={"X-API-Key": "test-api-token"},
+        ) as sse:
+            assert sse.status_code == 200
             for _ in sse.iter_lines():
                 pass
 
