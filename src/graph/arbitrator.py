@@ -17,8 +17,8 @@ from src.schemas.multi_agent import (
 )
 
 
-def _estimate_latency_ms(cfg: RAGConfig) -> float:
-    """Estimate P95 latency for budget conflict projection before running experiments."""
+def _raw_latency_model_ms(cfg: RAGConfig) -> float:
+    """Relative structural latency model used for baseline-calibrated P95 projection."""
     return (
         45.0
         + (cfg.recall_top_k * 3.5)
@@ -29,12 +29,50 @@ def _estimate_latency_ms(cfg: RAGConfig) -> float:
     )
 
 
-def _estimate_tokens(cfg: RAGConfig) -> float:
-    """Estimate average total tokens for budget conflict projection."""
+def _estimate_latency_ms(
+    cfg: RAGConfig,
+    *,
+    reference_cfg: RAGConfig | None = None,
+    reference_metrics: EvalMetrics | None = None,
+) -> float:
+    """Estimate P95 latency calibrated against real measured baseline/current P95."""
+    cand_raw = _raw_latency_model_ms(cfg)
+    if (
+        reference_cfg is not None
+        and reference_metrics is not None
+        and reference_metrics.p95_latency_ms > 0
+    ):
+        ref_raw = max(1.0, _raw_latency_model_ms(reference_cfg))
+        scale = float(reference_metrics.p95_latency_ms) / ref_raw
+        return round(cand_raw * scale, 2)
+    return cand_raw
+
+
+def _raw_tokens_model(cfg: RAGConfig) -> float:
+    """Relative structural token model used for baseline-calibrated token projection."""
     chunk_tokens = 240 if cfg.index_profile == "chunk_1024" else 135
     context_tokens = min(cfg.max_context_tokens, cfg.rerank_top_k * chunk_tokens)
     rewrite_tokens = 65 if cfg.enable_query_rewrite else 0
     return 140.0 + context_tokens + rewrite_tokens
+
+
+def _estimate_tokens(
+    cfg: RAGConfig,
+    *,
+    reference_cfg: RAGConfig | None = None,
+    reference_metrics: EvalMetrics | None = None,
+) -> float:
+    """Estimate average total tokens calibrated against real measured baseline/current tokens."""
+    cand_raw = _raw_tokens_model(cfg)
+    if (
+        reference_cfg is not None
+        and reference_metrics is not None
+        and reference_metrics.avg_total_tokens > 0
+    ):
+        ref_raw = max(1.0, _raw_tokens_model(reference_cfg))
+        scale = float(reference_metrics.avg_total_tokens) / ref_raw
+        return round(cand_raw * scale, 2)
+    return cand_raw
 
 
 def _sanitize_config_dict(raw: dict[str, Any]) -> RAGConfig:
@@ -77,6 +115,10 @@ def arbitrate_proposals(
     thresholds: GuardrailThresholds = GuardrailThresholds(),
     max_candidates: int = 3,
     clients: ModelClients | None = None,
+    *,
+    baseline_config: RAGConfig | None = None,
+    round_summaries: list[dict[str, Any]] | None = None,
+    tested_configs: list[dict[str, Any]] | None = None,
 ) -> ArbitrationResult:
     """Fuse specialist proposals, resolve conflicts, and emit 2~3 unique Pareto configs."""
     base_dict = current_best.normalized_dict()
@@ -114,11 +156,20 @@ def arbitrate_proposals(
         )
 
     naive_cfg = _sanitize_config_dict(naive_merged)
+    ref_cfg = baseline_config or current_best
     latency_budget = baseline_metrics.p95_latency_ms * thresholds.max_latency_ratio
     token_budget = baseline_metrics.avg_total_tokens * thresholds.max_tokens_ratio
 
-    projected_latency = _estimate_latency_ms(naive_cfg)
-    projected_tokens = _estimate_tokens(naive_cfg)
+    projected_latency = _estimate_latency_ms(
+        naive_cfg,
+        reference_cfg=ref_cfg,
+        reference_metrics=baseline_metrics,
+    )
+    projected_tokens = _estimate_tokens(
+        naive_cfg,
+        reference_cfg=ref_cfg,
+        reference_metrics=baseline_metrics,
+    )
 
     balanced_dict = naive_cfg.normalized_dict()
 
@@ -294,6 +345,8 @@ def arbitrate_proposals(
             "Combine retrieval_proposal and grounding_proposal while respecting hard latency "
             f"({thresholds.max_latency_ratio}x baseline) and token "
             f"({thresholds.max_tokens_ratio}x baseline) guardrails. "
+            "Inspect round_summaries and tested_configs carefully so you NEVER repeat previously "
+            "tested configurations or regress against prior metrics/failure breakdowns. "
             "Return strictly JSON with keys: conflicts (list of {conflict_type, description, "
             "resolution_strategy, compromise_params}) and candidates (list of 2-3 objects with "
             "{label, strategy, expected_tradeoff, config}). Every config must have valid "
@@ -304,11 +357,17 @@ def arbitrate_proposals(
             "round_num": round_num,
             "current_best": base_dict,
             "baseline_guardrails": {
+                "baseline_p95_latency_ms": round(baseline_metrics.p95_latency_ms, 2),
                 "p95_latency_limit_ms": round(latency_budget, 2),
+                "projected_merged_latency_ms": round(projected_latency, 2),
+                "baseline_avg_tokens": round(baseline_metrics.avg_total_tokens, 1),
                 "avg_tokens_limit": round(token_budget, 1),
+                "projected_merged_tokens": round(projected_tokens, 1),
             },
             "retrieval_proposal": r_changes,
             "grounding_proposal": g_changes,
+            "round_summaries": list(round_summaries or [])[-6:],
+            "tested_configs": list(tested_configs or [])[-12:],
         }
         try:
             llm_out = clients.structured_chat(

@@ -9,21 +9,39 @@ from src.schemas.eval import EvalMetrics
 
 @dataclass(frozen=True)
 class GuardrailThresholds:
-    """Hard guardrail limits relative to baseline metrics."""
+    """Hard guardrail limits relative to baseline metrics and optional retrieval weights."""
 
     max_latency_ratio: float = 1.5
     max_tokens_ratio: float = 1.4
     latency_violation_penalty: float = 0.22
     tokens_violation_penalty: float = 0.18
+    recall_weight: float = 0.55
+    mrr_weight: float = 0.45
+    ndcg_weight: float = 0.0
 
 
 def score_metrics(
     metrics: EvalMetrics,
     baseline: EvalMetrics | None = None,
     thresholds: GuardrailThresholds = GuardrailThresholds(),
+    *,
+    ndcg_weight: float | None = None,
 ) -> EvalMetrics:
     """Compute composite_score and apply hard guardrail penalties when exceeded."""
-    retrieval_score = (0.55 * metrics.recall_at_k) + (0.45 * metrics.mrr)
+    eff_ndcg_w = float(thresholds.ndcg_weight if ndcg_weight is None else ndcg_weight)
+    if eff_ndcg_w < 0.0:
+        raise ValueError(f"ndcg_weight must be >= 0.0, got {eff_ndcg_w}")
+    eff_recall_w = max(0.0, float(thresholds.recall_weight))
+    eff_mrr_w = max(0.0, float(thresholds.mrr_weight))
+    total_ret_w = eff_recall_w + eff_mrr_w + eff_ndcg_w
+    if total_ret_w <= 0.0:
+        eff_recall_w, eff_mrr_w, eff_ndcg_w, total_ret_w = 0.55, 0.45, 0.0, 1.0
+
+    retrieval_score = (
+        (eff_recall_w * metrics.recall_at_k)
+        + (eff_mrr_w * metrics.mrr)
+        + (eff_ndcg_w * metrics.ndcg_at_k)
+    ) / total_ret_w
     generation_score = (0.60 * metrics.faithfulness) + (0.40 * metrics.abstain_accuracy)
     quality_score = (0.50 * retrieval_score) + (0.50 * generation_score)
 

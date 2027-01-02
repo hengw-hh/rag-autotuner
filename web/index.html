@@ -435,6 +435,15 @@
             <button class="btn-chip" data-filter="negative">负样本拒答</button>
           </div>
         </h2>
+        <div id="holdoutGuardBox" class="rigor-bar hidden" style="justify-content:space-between;">
+          <span style="color:var(--amber);">
+            防过拟合保护：Holdout 盲测逐题明细默认折叠，仅展示聚合指标与 <code>holdout_significance</code> 置信区间，避免人工跨轮自适应过拟合。
+          </span>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;color:var(--text);">
+            <input type="checkbox" id="confirmRevealHoldout" style="width:auto;" />
+            我已了解风险，显式展开 Holdout 逐题明细
+          </label>
+        </div>
         <div id="badCases"></div>
       </section>
     </div>
@@ -534,6 +543,7 @@
     let activeEventSource = null;
     let currentReportPayload = null;
     let currentTraceFilter = "bad";
+    let holdoutDetailsUnlocked = false;
 
     function esc(v) {
       return String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -949,6 +959,9 @@
     }
 
     function renderReport(payload) {
+      holdoutDetailsUnlocked = false;
+      const revealCb = document.getElementById("confirmRevealHoldout");
+      if (revealCb) revealCb.checked = false;
       const report = payload.report;
       const extras = payload.extras || {};
       const db = report.baseline_dev_metrics;
@@ -1003,17 +1016,32 @@
 
       const rigorBar = document.getElementById("rigorBar");
       const sig = report.dev_significance;
+      const hsig = report.holdout_significance;
       const gen = report.generalization_check;
-      if (sig || gen) {
+      if (sig || hsig || gen) {
         const parts = [];
         if (sig) {
           const sigCls = sig.verdict === "significant_gain" ? "ok" : (sig.verdict === "regression" ? "err" : "warn");
           const sigLabel = sig.verdict.replace(/_/g, " ").toUpperCase();
+          const adjTxt = (sig.adjusted_p_value !== null && sig.adjusted_p_value !== undefined && Number(sig.num_candidates || 1) > 1)
+            ? ` · adj_p=${Number(sig.adjusted_p_value).toFixed(4)} (m=${sig.num_candidates})`
+            : "";
           parts.push(`
             <div class="rigor-item">
-              <span style="color:var(--muted);font-weight:600;">统计显著性:</span>
+              <span style="color:var(--muted);font-weight:600;">Dev 显著性:</span>
               <span class="badge ${sigCls}">${esc(sigLabel)}</span>
-              <span style="font-family:monospace;">95% CI [${Number(sig.ci_low).toFixed(4)}, ${Number(sig.ci_high).toFixed(4)}] · p=${Number(sig.p_value).toFixed(4)} · W/L/T=${sig.wins}/${sig.losses}/${sig.ties}</span>
+              <span style="font-family:monospace;">95% CI [${Number(sig.ci_low).toFixed(4)}, ${Number(sig.ci_high).toFixed(4)}] · p=${Number(sig.p_value).toFixed(4)}${adjTxt} · W/L/T=${sig.wins}/${sig.losses}/${sig.ties}</span>
+            </div>
+          `);
+        }
+        if (hsig) {
+          const hCls = hsig.verdict === "significant_gain" ? "ok" : (hsig.verdict === "regression" ? "err" : "warn");
+          const hLabel = hsig.verdict.replace(/_/g, " ").toUpperCase();
+          parts.push(`
+            <div class="rigor-item">
+              <span style="color:var(--muted);font-weight:600;">Holdout 盲测显著性:</span>
+              <span class="badge ${hCls}">${esc(hLabel)}</span>
+              <span style="font-family:monospace;">95% CI [${Number(hsig.ci_low).toFixed(4)}, ${Number(hsig.ci_high).toFixed(4)}] · p=${Number(hsig.p_value).toFixed(4)} · W/L/T=${hsig.wins}/${hsig.losses}/${hsig.ties}</span>
             </div>
           `);
         }
@@ -1145,30 +1173,7 @@
       }
 
       // Optional Score Margin chart (external targets)
-      const marginCard = document.getElementById("marginCard");
-      if (extras.score_distribution && extras.score_distribution.length > 0) {
-        marginCard.classList.remove("hidden");
-        const baseTh = Number(report.baseline_config.min_vector_score || 0.47);
-        const optTh = Number(report.best_config.min_vector_score || 0.45);
-        document.getElementById("marginLegend").textContent = `红线=基线 minVectorScore (${baseTh}) · 绿线=优化 minVectorScore (${optTh})`;
-        document.getElementById("marginChart").innerHTML = extras.score_distribution.map((row) => {
-          const w = Math.min(100, Math.max(2, row.top_vector_score * 100));
-          const cls = row.category === "negative" ? "neg-bar" : (row.baseline_hit ? "pos-bar" : "pos-miss");
-          return `
-            <div class="bar-row" title="${esc(row.query)}">
-              <span>${esc(row.sample_id)} <small style="color:var(--muted);">${row.split === "holdout" ? "H" : "D"}</small></span>
-              <div class="bar-track">
-                <div class="bar-fill ${cls}" style="width:${w.toFixed(1)}%"></div>
-                <div class="threshold-line" style="left:${(baseTh * 100).toFixed(1)}%;background:var(--red);"></div>
-                <div class="threshold-line" style="left:${(optTh * 100).toFixed(1)}%;background:var(--green);"></div>
-              </div>
-              <span style="text-align:right;color:${cls === "pos-miss" ? "var(--red)" : "var(--text)"}">${row.top_vector_score.toFixed(3)}</span>
-            </div>
-          `;
-        }).join("");
-      } else {
-        marginCard.classList.add("hidden");
-      }
+      renderMarginChart();
 
       // Optional Optimization Plan, Dual-Track Separation & Patch
       const planCard = document.getElementById("planCard");
@@ -1275,17 +1280,65 @@
       renderBadCasesOrTraces();
     }
 
+    function renderMarginChart() {
+      if (!currentReportPayload) return;
+      const report = currentReportPayload.report;
+      const extras = currentReportPayload.extras || {};
+      const marginCard = document.getElementById("marginCard");
+      if (extras.score_distribution && extras.score_distribution.length > 0) {
+        marginCard.classList.remove("hidden");
+        const baseTh = Number(report.baseline_config.min_vector_score || 0.47);
+        const optTh = Number(report.best_config.min_vector_score || 0.45);
+        const visibleRows = holdoutDetailsUnlocked
+          ? extras.score_distribution
+          : extras.score_distribution.filter((row) => row.split !== "holdout");
+        const hiddenNote = holdoutDetailsUnlocked ? "" : " · Holdout 单题已默认折叠";
+        document.getElementById("marginLegend").textContent = `红线=基线 minVectorScore (${baseTh}) · 绿线=优化 minVectorScore (${optTh})${hiddenNote}`;
+        document.getElementById("marginChart").innerHTML = visibleRows.map((row) => {
+          const w = Math.min(100, Math.max(2, row.top_vector_score * 100));
+          const cls = row.category === "negative" ? "neg-bar" : (row.baseline_hit ? "pos-bar" : "pos-miss");
+          return `
+            <div class="bar-row" title="${esc(row.query)}">
+              <span>${esc(row.sample_id)} <small style="color:var(--muted);">${row.split === "holdout" ? "H" : "D"}</small></span>
+              <div class="bar-track">
+                <div class="bar-fill ${cls}" style="width:${w.toFixed(1)}%"></div>
+                <div class="threshold-line" style="left:${(baseTh * 100).toFixed(1)}%;background:var(--red);"></div>
+                <div class="threshold-line" style="left:${(optTh * 100).toFixed(1)}%;background:var(--green);"></div>
+              </div>
+              <span style="text-align:right;color:${cls === "pos-miss" ? "var(--red)" : "var(--text)"}">${row.top_vector_score.toFixed(3)}</span>
+            </div>
+          `;
+        }).join("");
+      } else {
+        marginCard.classList.add("hidden");
+      }
+    }
+
     function renderBadCasesOrTraces() {
       if (!currentReportPayload) return;
       const report = currentReportPayload.report;
       const extras = currentReportPayload.extras || {};
       const filterBar = document.getElementById("traceFilters");
+      const guardBox = document.getElementById("holdoutGuardBox");
       const box = document.getElementById("badCases");
 
       if (extras.baseline_traces && extras.baseline_traces.length > 0) {
         filterBar.classList.remove("hidden");
+        const hasHoldoutTraces = extras.baseline_traces.some((t) => t.split === "holdout");
+        if (hasHoldoutTraces) {
+          guardBox.classList.remove("hidden");
+        } else {
+          guardBox.classList.add("hidden");
+        }
         const tunedMap = Object.fromEntries((extras.tuned_traces || []).map((t) => [t.sample_id, t]));
-        let items = extras.baseline_traces;
+        if (currentTraceFilter === "holdout" && !holdoutDetailsUnlocked) {
+          box.className = "";
+          box.innerHTML = `<div style="color:var(--muted);padding:12px;">Holdout 逐题明细已折叠。请先查看上方聚合指标与 <code>holdout_significance</code> 置信区间；如需审计单题，请勾选上方显式确认开关。</div>`;
+          return;
+        }
+        let items = holdoutDetailsUnlocked
+          ? extras.baseline_traces
+          : extras.baseline_traces.filter((t) => t.split !== "holdout");
         if (currentTraceFilter === "bad") {
           items = items.filter((t) => {
             const a = tunedMap[t.sample_id];
@@ -1330,6 +1383,7 @@
         }).join("") || `<div style="color:var(--muted);">当前筛选无记录。</div>`;
       } else {
         filterBar.classList.add("hidden");
+        guardBox.classList.add("hidden");
         box.className = "badcase-grid";
         box.innerHTML = (report.top_bad_cases || []).map((c) => `
           <div class="badcase-card">
@@ -1560,6 +1614,11 @@
         b.textContent = "已复制";
         setTimeout(() => { b.textContent = "复制配置 / 补丁"; }, 1600);
       }
+    });
+    document.getElementById("confirmRevealHoldout").addEventListener("change", (e) => {
+      holdoutDetailsUnlocked = Boolean(e.target.checked);
+      renderMarginChart();
+      renderBadCasesOrTraces();
     });
     document.getElementById("traceFilters").querySelectorAll("button").forEach((btn) => {
       btn.addEventListener("click", () => {

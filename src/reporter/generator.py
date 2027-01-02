@@ -43,6 +43,9 @@ def build_comparison_report(
     approval_status: str = "pending",
     usage_summary: dict[str, object] | None = None,
     holdout_provenance: HoldoutProvenance | None = None,
+    baseline_holdout_samples: list[SampleEvalResult] | None = None,
+    best_holdout_samples: list[SampleEvalResult] | None = None,
+    num_candidates: int = 1,
 ) -> ComparisonReport:
     """Assemble the strongly-typed ComparisonReport model."""
     base_dict = baseline_config.normalized_dict()
@@ -91,7 +94,25 @@ def build_comparison_report(
         baseline_dev_metrics.avg_total_tokens, best_dev_metrics.avg_total_tokens
     )
 
-    dev_significance = compute_paired_significance(paired_base_scores, paired_best_scores)
+    dev_significance = compute_paired_significance(
+        paired_base_scores,
+        paired_best_scores,
+        num_candidates=max(1, int(num_candidates)),
+    )
+
+    holdout_significance = None
+    if baseline_holdout_samples and best_holdout_samples:
+        best_hold_by_id = {s.sample_id: s for s in best_holdout_samples}
+        hold_base_scores: list[float] = []
+        hold_best_scores: list[float] = []
+        for base_hs in baseline_holdout_samples:
+            best_hs = best_hold_by_id.get(base_hs.sample_id)
+            if best_hs is None:
+                continue
+            hold_base_scores.append(base_hs.sample_score)
+            hold_best_scores.append(best_hs.sample_score)
+        holdout_significance = compute_paired_significance(hold_base_scores, hold_best_scores)
+
     generalization_check = evaluate_generalization(
         baseline_dev_metrics.composite_score,
         best_dev_metrics.composite_score,
@@ -119,6 +140,7 @@ def build_comparison_report(
         arbitration_traces=arbitration_traces,
         usage_summary=dict(usage_summary) if usage_summary else None,
         dev_significance=dev_significance,
+        holdout_significance=holdout_significance,
         generalization_check=generalization_check,
         holdout_provenance=holdout_provenance,
         approval_status=approval_status,  # type: ignore[arg-type]
@@ -189,16 +211,30 @@ def render_markdown_report(report: ComparisonReport) -> str:
         if hp.notes:
             lines.append(f"- **说明**: {hp.notes}")
 
-    if report.dev_significance or report.generalization_check:
+    if report.dev_significance or report.holdout_significance or report.generalization_check:
         lines.extend(["", "### 统计显著性与泛化校验", ""])
         if report.dev_significance is not None:
             sig = report.dev_significance
+            adj_info = (
+                f", adj_p=`{sig.adjusted_p_value:.4f}` (m={sig.num_candidates})"
+                if sig.adjusted_p_value is not None and sig.num_candidates > 1
+                else ""
+            )
             lines.append(
                 f"- **Dev 配对显著性 (Bootstrap 95% CI)**: `{sig.verdict}` | "
                 f"mean_delta=`{sig.mean_delta:+.4f}`, "
                 f"95% CI=`[{sig.ci_low:+.4f}, {sig.ci_high:+.4f}]`, "
-                f"p=`{sig.p_value:.4f}`, "
+                f"p=`{sig.p_value:.4f}`{adj_info}, "
                 f"W/L/T=`{sig.wins}/{sig.losses}/{sig.ties}` (n={sig.sample_count})"
+            )
+        if report.holdout_significance is not None:
+            hsig = report.holdout_significance
+            lines.append(
+                f"- **Holdout 盲测配对显著性 (Bootstrap 95% CI)**: `{hsig.verdict}` | "
+                f"mean_delta=`{hsig.mean_delta:+.4f}`, "
+                f"95% CI=`[{hsig.ci_low:+.4f}, {hsig.ci_high:+.4f}]`, "
+                f"p=`{hsig.p_value:.4f}`, "
+                f"W/L/T=`{hsig.wins}/{hsig.losses}/{hsig.ties}` (n={hsig.sample_count})"
             )
         if report.generalization_check is not None:
             gen = report.generalization_check

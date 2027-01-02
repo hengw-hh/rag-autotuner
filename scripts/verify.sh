@@ -19,7 +19,14 @@ forbidden_files = [
     Path("src/graph/arbitrator.py"),
     Path("src/graph/subgraphs/retrieval_specialist.py"),
     Path("src/graph/subgraphs/grounding_specialist.py"),
+    Path("src/targets/param_space.py"),
 ]
+subgraphs_dir = Path("src/graph/subgraphs")
+if subgraphs_dir.exists():
+    for py_file in sorted(subgraphs_dir.glob("*.py")):
+        if py_file not in forbidden_files:
+            forbidden_files.append(py_file)
+
 violations = []
 pattern = re.compile(r"\bholdout\b", re.IGNORECASE)
 
@@ -31,11 +38,8 @@ for path in forbidden_files:
         if pattern.search(code_part):
             violations.append(f"{path}:{lineno}: {line.strip()}")
 
-nodes_path = Path("src/graph/nodes.py")
-if nodes_path.exists():
-    source = nodes_path.read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    protected_funcs = {
+protected_by_file = {
+    Path("src/graph/nodes.py"): {
         "eval_baseline",
         "triage_bad_cases",
         "retrieval_specialist_node",
@@ -44,15 +48,53 @@ if nodes_path.exists():
         "fanout_experiments",
         "run_experiment",
         "decide_next",
-    }
+    },
+    Path("src/targets/external_workflow.py"): {
+        "eval_baseline",
+        "triage_bad_cases",
+        "retrieval_specialist",
+        "grounding_specialist",
+        "budget_arbitrator",
+        "fanout_experiments",
+        "run_experiment",
+        "decide_next",
+        "_propose_schema_domain_changes",
+        "_domain_allowed_names",
+        "_sanitize_external_search_changes",
+    },
+    Path("src/targets/sqlite_hybrid.py"): {
+        "classify_external_failure",
+        "judge_external_traces",
+        "aggregate_external_traces",
+        "load_dev_samples",
+        "evaluate_samples",
+        "run_live_query",
+        "apply_config",
+    },
+    Path("src/targets/http_rag.py"): {
+        "load_dev_samples",
+        "evaluate_samples",
+        "run_live_query",
+        "apply_config",
+    },
+}
+
+for target_path, protected_funcs in protected_by_file.items():
+    if not target_path.exists():
+        continue
+    source = target_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in protected_funcs:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name in protected_funcs
+        ):
             segment = ast.get_source_segment(source, node) or ""
             for offset, line in enumerate(segment.splitlines()):
                 code_part = line.split("#", 1)[0]
                 if pattern.search(code_part):
                     violations.append(
-                        f"{nodes_path}:{node.lineno + offset} ({node.name}): {line.strip()}"
+                        f"{target_path}:{node.lineno + offset} ({node.name}): {line.strip()}"
                     )
 
 if violations:

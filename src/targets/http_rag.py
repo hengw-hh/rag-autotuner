@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
+from tenacity import (
+    Retrying,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from src.api.security import sign_webhook_payload, validate_target_url
 from src.evaluator.judge import FaithfulnessJudge
@@ -18,10 +26,10 @@ from src.evaluator.judge import FaithfulnessJudge
 if TYPE_CHECKING:
     from src.evaluator.holdout_generator import CorpusDocument
 from src.rag_engine.clients import (
-    ABSTAIN_PREFIX,
     ModelClients,
     estimate_tokens,
     get_model_clients,
+    is_abstention_response,
 )
 from src.rag_engine.usage import record_usage
 from src.targets.base import (
@@ -35,6 +43,7 @@ from src.targets.base import (
     TargetLiveQueryResult,
     TargetProfile,
     TargetQueryHit,
+    compute_external_ndcg_at_k,
     load_flexible_dataset,
     split_stratified_dev_holdout,
 )
@@ -44,6 +53,27 @@ from src.targets.sqlite_hybrid import (
     classify_external_failure,
     judge_external_traces,
 )
+
+
+class _RetryableHttpStatusError(RuntimeError):
+    """Internal wrapper to retry transient 429/5xx HTTP responses via tenacity."""
+
+    def __init__(self, response: httpx.Response) -> None:
+        super().__init__(f"Retryable HTTP status {response.status_code}")
+        self.response = response
+
+
+def _is_retryable_http_exception(exc: BaseException) -> bool:
+    return isinstance(
+        exc,
+        (
+            _RetryableHttpStatusError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.RemoteProtocolError,
+            httpx.TransportError,
+        ),
+    )
 
 
 class HttpRagTarget(ExternalTargetAdapter):
@@ -88,6 +118,16 @@ class HttpRagTarget(ExternalTargetAdapter):
             str(s.get("publish_config_path", f"configs/targets/{profile.target_id}.tuned.json"))
         )
         self.timeout_sec = float(s.get("timeout_sec", 30.0))
+        self.max_retries = max(
+            1,
+            int(s.get("max_retries", os.getenv("HTTP_RAG_MAX_RETRIES", "3"))),
+        )
+        self.retry_min_wait = float(
+            s.get("retry_min_wait", os.getenv("HTTP_RAG_RETRY_MIN_WAIT_SEC", "0.1"))
+        )
+        self.retry_max_wait = float(
+            s.get("retry_max_wait", os.getenv("HTTP_RAG_RETRY_MAX_WAIT_SEC", "2.0"))
+        )
         self.headers: dict[str, str] = {"Content-Type": "application/json"}
         api_key_env = str(s.get("api_key_env", "")).strip()
         resolved_api_key = (
@@ -100,9 +140,46 @@ class HttpRagTarget(ExternalTargetAdapter):
             if header_name.lower() == "authorization" and not val.lower().startswith("bearer "):
                 val = f"Bearer {val}"
             self.headers[header_name] = val
-        self._client = http_client
+        self._client_lock = threading.Lock()
+        self._owns_client = http_client is None
+        self._client: httpx.Client | None = http_client
+        self._closed = False
+        if self._owns_client:
+            atexit.register(self.close)
         self.clients = clients or get_model_clients()
         self.judge = FaithfulnessJudge(clients=self.clients)
+
+    def _get_http_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._client is None:
+                self._client = httpx.Client(
+                    timeout=self.timeout_sec,
+                    follow_redirects=False,
+                    limits=httpx.Limits(
+                        max_connections=20,
+                        max_keepalive_connections=10,
+                    ),
+                )
+                self._owns_client = True
+                self._closed = False
+            return self._client
+
+    def close(self) -> None:
+        """Close owned persistent httpx.Client connection pool cleanly."""
+        with self._client_lock:
+            if self._owns_client and self._client is not None and not self._closed:
+                self._closed = True
+                try:
+                    self._client.close()
+                except Exception:
+                    pass
+                self._client = None
+
+    def __enter__(self) -> HttpRagTarget:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
 
     def param_space(self) -> ParamSpace | None:
         if self._inline_param_space is not None:
@@ -177,10 +254,31 @@ class HttpRagTarget(ExternalTargetAdapter):
             kwargs["content"] = content
         elif json_body is not None:
             kwargs["json"] = json_body
-        if self._client is not None:
-            return self._client.request(method, validated_url, follow_redirects=False, **kwargs)
-        with httpx.Client(timeout=self.timeout_sec, follow_redirects=False) as client:
-            return client.request(method, validated_url, **kwargs)
+
+        client = self._get_http_client()
+        retrying = Retrying(
+            stop=stop_after_attempt(self.max_retries),
+            wait=wait_exponential(
+                multiplier=self.retry_min_wait,
+                min=self.retry_min_wait,
+                max=self.retry_max_wait,
+            ),
+            retry=retry_if_exception(_is_retryable_http_exception),
+            reraise=True,
+        )
+
+        def _send_once() -> httpx.Response:
+            # Re-validate target URL before every attempt to defend against DNS rebinding
+            safe_url = validate_target_url(validated_url)
+            resp = client.request(method, safe_url, follow_redirects=False, **kwargs)
+            if resp.status_code == 429 or resp.status_code >= 500:
+                raise _RetryableHttpStatusError(resp)
+            return resp
+
+        try:
+            return retrying(_send_once)
+        except _RetryableHttpStatusError as exc:
+            return exc.response
 
     def inspect(self) -> TargetHealth:
         ds_exists = self.dataset_path.exists()
@@ -339,14 +437,7 @@ class HttpRagTarget(ExternalTargetAdapter):
         if raw_abstained is not None:
             abstained = bool(raw_abstained)
         else:
-            low_ans = answer.lower()
-            abstained = (
-                len(hits) == 0
-                or answer.startswith(ABSTAIN_PREFIX)
-                or "cannot find" in low_ans
-                or "insufficient evidence" in low_ans
-                or "无法回答" in answer
-            )
+            abstained = len(hits) == 0 or is_abstention_response(answer)
         return hits, raw_top5, embed_ms, search_ms, answer, abstained
 
     def evaluate_samples(
@@ -366,6 +457,7 @@ class HttpRagTarget(ExternalTargetAdapter):
             search_times.append(s_ms)
             top_raw = raw_top5[0] if raw_top5 else None
             returned_chars = sum(len(h.title) + len(h.content) for h in hits)
+            ndcg_val = compute_external_ndcg_at_k(sample, hits)
 
             if sample.category == "positive":
                 blob = " ".join(f"{h.title} {h.content}".lower() for h in hits)
@@ -407,6 +499,7 @@ class HttpRagTarget(ExternalTargetAdapter):
                         term_coverage=round(cov, 4),
                         hit_success=hit_ok,
                         mrr=round(mrr, 4),
+                        ndcg_at_k=ndcg_val,
                         top_raw_vector_score=top_raw.vector_score if top_raw else 0.0,
                         top_raw_doc_id=top_raw.doc_id if top_raw else "",
                         top_raw_title=top_raw.title if top_raw else "",
@@ -434,6 +527,7 @@ class HttpRagTarget(ExternalTargetAdapter):
                         term_coverage=0.0 if is_fp else 1.0,
                         hit_success=not is_fp,
                         mrr=0.0 if is_fp else 1.0,
+                        ndcg_at_k=ndcg_val,
                         false_positive=is_fp,
                         top_raw_vector_score=top_raw.vector_score if top_raw else 0.0,
                         top_raw_doc_id=top_raw.doc_id if top_raw else "",

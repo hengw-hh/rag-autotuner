@@ -20,7 +20,7 @@ from src.evaluator.holdout_generator import (
 from src.evaluator.statistics import compute_paired_significance, evaluate_generalization
 from src.graph.state import merge_round_experiments
 from src.rag_engine.clients import ModelClients, get_model_clients
-from src.rag_engine.usage import get_active_tracker
+from src.rag_engine.usage import BudgetExceededException, get_active_tracker
 from src.schemas.report import HoldoutProvenance
 from src.targets.base import (
     ExternalEvalMetrics,
@@ -93,7 +93,7 @@ def _to_standard_metrics(m: ExternalEvalMetrics) -> dict[str, Any]:
     return {
         "recall_at_k": m.hit_rate,
         "mrr": m.mrr,
-        "ndcg_at_k": 0.0,
+        "ndcg_at_k": m.ndcg_at_k,
         "faithfulness": m.faithfulness if has_e2e_faith else m.term_coverage,
         "faithfulness_mode": "e2e_judged" if has_e2e_faith else "retrieval_term_coverage",
         "faithfulness_evaluated_count": m.faithfulness_evaluated_count,
@@ -112,6 +112,84 @@ def _to_standard_metrics(m: ExternalEvalMetrics) -> dict[str, Any]:
         "max_neg_vector_score": m.max_neg_vector_score,
         "score_margin": m.score_margin,
     }
+
+
+_EXT_RETRIEVAL_KEYS = frozenset(
+    {"top_k", "min_vector_score", "vector_weight", "text_weight", "fts_rescue_min_vector"}
+)
+_EXT_GROUNDING_KEYS = frozenset({"min_score", "max_chunks_per_entity"})
+
+
+def _sanitize_external_search_changes(
+    raw_changes: dict[str, Any],
+    allowed_keys: frozenset[str] | set[str],
+) -> dict[str, Any]:
+    """Clamp and validate external LLM proposed_changes against ExternalSearchConfig bounds."""
+    cleaned: dict[str, Any] = {}
+    if "top_k" in raw_changes and "top_k" in allowed_keys:
+        try:
+            cleaned["top_k"] = max(1, min(10, int(raw_changes["top_k"])))
+        except (TypeError, ValueError):
+            pass
+    if "min_score" in raw_changes and "min_score" in allowed_keys:
+        try:
+            cleaned["min_score"] = round(max(0.0, min(0.95, float(raw_changes["min_score"]))), 4)
+        except (TypeError, ValueError):
+            pass
+    if "min_vector_score" in raw_changes and "min_vector_score" in allowed_keys:
+        try:
+            cleaned["min_vector_score"] = round(
+                max(0.0, min(0.95, float(raw_changes["min_vector_score"]))), 4
+            )
+        except (TypeError, ValueError):
+            pass
+    if "vector_weight" in raw_changes and "vector_weight" in allowed_keys:
+        try:
+            vw = round(max(0.0, min(1.0, float(raw_changes["vector_weight"]))), 4)
+            cleaned["vector_weight"] = vw
+            cleaned["text_weight"] = round(1.0 - vw, 4)
+        except (TypeError, ValueError):
+            pass
+    elif "text_weight" in raw_changes and "text_weight" in allowed_keys:
+        try:
+            tw = round(max(0.0, min(1.0, float(raw_changes["text_weight"]))), 4)
+            cleaned["text_weight"] = tw
+            cleaned["vector_weight"] = round(1.0 - tw, 4)
+        except (TypeError, ValueError):
+            pass
+    if "max_chunks_per_entity" in raw_changes and "max_chunks_per_entity" in allowed_keys:
+        try:
+            cleaned["max_chunks_per_entity"] = max(
+                0, min(5, int(raw_changes["max_chunks_per_entity"]))
+            )
+        except (TypeError, ValueError):
+            pass
+    if "fts_rescue_min_vector" in raw_changes and "fts_rescue_min_vector" in allowed_keys:
+        raw_rescue = raw_changes["fts_rescue_min_vector"]
+        if raw_rescue is None:
+            cleaned["fts_rescue_min_vector"] = None
+        else:
+            try:
+                cleaned["fts_rescue_min_vector"] = round(
+                    max(0.0, min(0.95, float(raw_rescue))), 4
+                )
+            except (TypeError, ValueError):
+                pass
+    return cleaned
+
+
+def _merge_external_search_config(
+    base_cfg: ExternalSearchConfig,
+    changes: dict[str, Any],
+) -> ExternalSearchConfig:
+    """Safely merge sanitized proposed changes onto base_cfg preserving weight invariants."""
+    merged = base_cfg.normalized_dict()
+    merged.update(changes)
+    if "vector_weight" in changes or "text_weight" in changes:
+        vw = round(max(0.0, min(1.0, float(merged["vector_weight"]))), 4)
+        merged["vector_weight"] = vw
+        merged["text_weight"] = round(1.0 - vw, 4)
+    return ExternalSearchConfig.model_validate(merged)
 
 
 def _pct_delta(base: float, new: float) -> float:
@@ -429,8 +507,8 @@ def build_external_target_workflow(
                     (
                         "You are the Retrieval Specialist tuning an external hybrid RAG target. "
                         "Return JSON with keys: proposed_changes (subset of top_k 1..10, "
-                        "min_vector_score 0.2..0.85, vector_weight 0..1, text_weight 0..1, "
-                        "fts_rescue_min_vector 0.2..0.85) and rationale (string)."
+                        "min_vector_score 0.0..0.95, vector_weight 0..1, text_weight 0..1, "
+                        "fts_rescue_min_vector 0.0..0.95 or null) and rationale (string)."
                     ),
                     json.dumps(
                         {
@@ -444,11 +522,24 @@ def build_external_target_workflow(
                         ensure_ascii=False,
                     ),
                 )
+                raw_llm_changes = llm_out.get("proposed_changes")
+                llm_applied = False
+                if isinstance(raw_llm_changes, dict):
+                    sanitized_llm = _sanitize_external_search_changes(
+                        raw_llm_changes, _EXT_RETRIEVAL_KEYS
+                    )
+                    if sanitized_llm:
+                        proposed = sanitized_llm
+                        llm_applied = True
                 if isinstance(llm_out.get("rationale"), str) and llm_out["rationale"].strip():
                     rationale = llm_out["rationale"].strip()
                     reasoning_mode = "llm"
+                elif llm_applied:
+                    reasoning_mode = "llm"
                 else:
                     reasoning_mode = "llm_fallback"
+            except BudgetExceededException:
+                reasoning_mode = "llm_fallback"
             except Exception:
                 reasoning_mode = "llm_fallback"
 
@@ -612,10 +703,13 @@ def build_external_target_workflow(
                 llm_out = resolved_clients.structured_chat(
                     (
                         "You are the Grounding Specialist tuning abstention and faithfulness "
-                        "for an external RAG target. Return JSON with keys: rationale (string)."
+                        "for an external RAG target. Return JSON with keys: proposed_changes "
+                        "(subset of min_score 0.0..0.95, max_chunks_per_entity 0..5) and "
+                        "rationale (string)."
                     ),
                     json.dumps(
                         {
+                            "current_config": state["best_config"],
                             "metrics": dev_m.model_dump(mode="json"),
                             "bad_cases": [
                                 {
@@ -629,11 +723,24 @@ def build_external_target_workflow(
                         ensure_ascii=False,
                     ),
                 )
+                raw_llm_changes = llm_out.get("proposed_changes")
+                llm_applied = False
+                if isinstance(raw_llm_changes, dict):
+                    sanitized_llm = _sanitize_external_search_changes(
+                        raw_llm_changes, _EXT_GROUNDING_KEYS
+                    )
+                    if sanitized_llm:
+                        proposed = sanitized_llm
+                        llm_applied = True
                 if isinstance(llm_out.get("rationale"), str) and llm_out["rationale"].strip():
                     rationale = llm_out["rationale"].strip()
                     reasoning_mode = "llm"
+                elif llm_applied:
+                    reasoning_mode = "llm"
                 else:
                     reasoning_mode = "llm_fallback"
+            except BudgetExceededException:
+                reasoning_mode = "llm_fallback"
             except Exception:
                 reasoning_mode = "llm_fallback"
 
@@ -653,6 +760,22 @@ def build_external_target_workflow(
 
     def budget_arbitrator(state: ExternalTunerState) -> dict[str, Any]:
         round_num = int(state["current_round"])
+        tracker = get_active_tracker()
+        if tracker is not None:
+            budget_exceeded, budget_reason = tracker.check_budget()
+            if budget_exceeded:
+                arb_trace = {
+                    "round_num": round_num,
+                    "conflicts": [],
+                    "selected_candidates": [],
+                    "deduplicated_count": 0,
+                    "summary": f"Round {round_num} skipped candidate fan-out: {budget_reason}.",
+                }
+                return {
+                    "arbitration_result": arb_trace,
+                    "candidate_configs": [],
+                    "arbitration_traces": [arb_trace],
+                }
         dev_m = ExternalEvalMetrics.model_validate(state["baseline_dev_metrics"])
         tested = set(state.get("tested_fingerprints", []))
 
@@ -766,8 +889,68 @@ def build_external_target_workflow(
             }
         )
 
+        cur_best_cfg = ExternalSearchConfig.model_validate(state["best_config"])
+        ret_prop = state.get("retrieval_proposal") or {}
+        grd_prop = state.get("grounding_proposal") or {}
+        ret_changes = (
+            _sanitize_external_search_changes(
+                ret_prop.get("proposed_changes") or {}, _EXT_RETRIEVAL_KEYS
+            )
+            if not ret_prop.get("skipped")
+            else {}
+        )
+        grd_changes = (
+            _sanitize_external_search_changes(
+                grd_prop.get("proposed_changes") or {}, _EXT_GROUNDING_KEYS
+            )
+            if not grd_prop.get("skipped")
+            else {}
+        )
+        has_llm_proposal = (
+            ret_prop.get("reasoning_mode") == "llm"
+            or grd_prop.get("reasoning_mode") == "llm"
+        )
+        proposal_pool: list[tuple[str, str, ExternalSearchConfig, str]] = []
+        merged_specialist_changes = {**ret_changes, **grd_changes}
+        if merged_specialist_changes and (has_llm_proposal or not resolved_clients.mock_mode):
+            merged_cfg = _merge_external_search_config(cur_best_cfg, merged_specialist_changes)
+            merged_track = (
+                "enhanced"
+                if (
+                    merged_cfg.max_chunks_per_entity > 0
+                    or merged_cfg.fts_rescue_min_vector is not None
+                )
+                else "config_only"
+            )
+            proposal_pool.append(
+                (
+                    f"R{round_num}-LLM: Specialist Merged Proposal",
+                    merged_track,
+                    merged_cfg,
+                    "Applies sanitized Retrieval & Grounding Specialist LLM proposed_changes.",
+                )
+            )
+            if ret_changes and grd_changes:
+                ret_only_cfg = _merge_external_search_config(cur_best_cfg, ret_changes)
+                ret_track = (
+                    "enhanced"
+                    if (
+                        ret_only_cfg.max_chunks_per_entity > 0
+                        or ret_only_cfg.fts_rescue_min_vector is not None
+                    )
+                    else "config_only"
+                )
+                proposal_pool.append(
+                    (
+                        f"R{round_num}-LLM: Retrieval Proposal Probe",
+                        ret_track,
+                        ret_only_cfg,
+                        "Tests sanitized Retrieval Specialist LLM proposed_changes independently.",
+                    )
+                )
+
         if round_num == 1:
-            raw_pool = [
+            fallback_pool = [
                 (
                     "R1-A: Config-Only Safe Margin + TopK 3",
                     "config_only",
@@ -808,7 +991,7 @@ def build_external_target_workflow(
                 ),
             ]
         else:
-            raw_pool = [
+            fallback_pool = [
                 (
                     f"R{round_num}-A: Lean Entity-Diverse TopK 3",
                     "enhanced",
@@ -851,9 +1034,13 @@ def build_external_target_workflow(
                 ),
             ]
 
+        raw_pool = proposal_pool + fallback_pool
+        max_candidates = 3
         selected: list[dict[str, Any]] = []
         dedup = 0
         for label, track, cfg, rationale in raw_pool:
+            if len(selected) >= max_candidates:
+                break
             fp = cfg.fingerprint()
             if fp in tested:
                 dedup += 1
@@ -909,19 +1096,38 @@ def build_external_target_workflow(
 
     def run_experiment(payload: dict[str, Any]) -> dict[str, Any]:
         dev_samples = adapter.load_dev_samples()
-        if ps is not None:
-            cfg_dict = ps.sanitize_config(payload["config"], hot_only=True)
-            cfg_fp = ps.fingerprint(cfg_dict)
-            metrics, traces = adapter.evaluate_samples(
-                dev_samples, cfg_dict, baseline_chars=float(payload["baseline_chars"])
+        try:
+            if ps is not None:
+                cfg_dict = ps.sanitize_config(payload["config"], hot_only=True)
+                cfg_fp = ps.fingerprint(cfg_dict)
+                metrics, traces = adapter.evaluate_samples(
+                    dev_samples, cfg_dict, baseline_chars=float(payload["baseline_chars"])
+                )
+            else:
+                cfg = ExternalSearchConfig.model_validate(payload["config"])
+                cfg_dict = cfg.normalized_dict()
+                cfg_fp = cfg.fingerprint()
+                metrics, traces = adapter.evaluate_samples(
+                    dev_samples, cfg, baseline_chars=float(payload["baseline_chars"])
+                )
+            budget_aborted = False
+        except BudgetExceededException:
+            cfg_dict = dict(payload["config"])
+            cfg_fp = ""
+            metrics = ExternalEvalMetrics(
+                sample_count=0,
+                positive_count=0,
+                negative_count=0,
+                hit_rate=0.0,
+                term_coverage=0.0,
+                mrr=0.0,
+                ndcg_at_k=0.0,
+                abstain_accuracy=1.0,
+                false_positive_rate=0.0,
+                composite_score=0.0,
             )
-        else:
-            cfg = ExternalSearchConfig.model_validate(payload["config"])
-            cfg_dict = cfg.normalized_dict()
-            cfg_fp = cfg.fingerprint()
-            metrics, traces = adapter.evaluate_samples(
-                dev_samples, cfg, baseline_chars=float(payload["baseline_chars"])
-            )
+            traces = []
+            budget_aborted = True
         return {
             "round_experiments": [
                 {
@@ -933,6 +1139,7 @@ def build_external_target_workflow(
                     "fingerprint": cfg_fp,
                     "metrics": metrics.model_dump(mode="json"),
                     "traces": [t.model_dump(mode="json") for t in traces],
+                    "budget_aborted": budget_aborted,
                 }
             ]
         }
@@ -975,9 +1182,10 @@ def build_external_target_workflow(
                     best_cfg_only_metrics = exp["metrics"]
 
         improved = False
-        if experiments:
+        complete_experiments = [e for e in experiments if not bool(e.get("budget_aborted", False))]
+        if complete_experiments:
             ordered = sorted(
-                experiments,
+                complete_experiments,
                 key=lambda e: (
                     not bool(e["metrics"]["guardrail_violated"]),
                     float(e["metrics"]["composite_score"]),
@@ -1108,10 +1316,26 @@ def build_external_target_workflow(
             base_cfg = ExternalSearchConfig.model_validate(state["baseline_config"])
             best_cfg = ExternalSearchConfig.model_validate(state["best_config"])
 
-        base_m, base_traces = adapter.evaluate_samples(holdout_samples, base_cfg)
-        best_m, best_traces = adapter.evaluate_samples(
-            holdout_samples, best_cfg, baseline_chars=base_m.avg_returned_chars
-        )
+        try:
+            base_m, base_traces = adapter.evaluate_samples(holdout_samples, base_cfg)
+            best_m, best_traces = adapter.evaluate_samples(
+                holdout_samples, best_cfg, baseline_chars=base_m.avg_returned_chars
+            )
+        except BudgetExceededException:
+            empty_m = ExternalEvalMetrics(
+                sample_count=0,
+                positive_count=0,
+                negative_count=0,
+                hit_rate=0.0,
+                term_coverage=0.0,
+                mrr=0.0,
+                ndcg_at_k=0.0,
+                abstain_accuracy=1.0,
+                false_positive_rate=0.0,
+                composite_score=0.0,
+            )
+            base_m, base_traces = empty_m, []
+            best_m, best_traces = empty_m, []
         return {
             "baseline_holdout_metrics": base_m.model_dump(mode="json"),
             "baseline_holdout_traces": [t.model_dump(mode="json") for t in base_traces],
@@ -1372,9 +1596,35 @@ def build_external_target_workflow(
                 paired_base_scores.append(float(bt.get("term_coverage", 0.0)))
                 paired_best_scores.append(float(at.get("term_coverage", 0.0)))
 
+        num_candidates = max(
+            1,
+            sum(int(r.get("candidate_count", 0)) for r in state.get("round_summaries", []))
+            or max(1, len(state.get("tested_fingerprints", [])) - 1),
+        )
         dev_significance = compute_paired_significance(
-            paired_base_scores, paired_best_scores
+            paired_base_scores,
+            paired_best_scores,
+            num_candidates=num_candidates,
         ).model_dump(mode="json")
+
+        best_hold_by_id = {t["sample_id"]: t for t in state["best_holdout_traces"]}
+        paired_hold_base: list[float] = []
+        paired_hold_best: list[float] = []
+        for bt in state["baseline_holdout_traces"]:
+            at = best_hold_by_id.get(bt["sample_id"])
+            if at is None:
+                continue
+            if bt.get("faithfulness") is not None and at.get("faithfulness") is not None:
+                paired_hold_base.append(float(bt["faithfulness"]))
+                paired_hold_best.append(float(at["faithfulness"]))
+            else:
+                paired_hold_base.append(float(bt.get("term_coverage", 0.0)))
+                paired_hold_best.append(float(at.get("term_coverage", 0.0)))
+
+        holdout_significance = compute_paired_significance(
+            paired_hold_base, paired_hold_best
+        ).model_dump(mode="json")
+
         generalization_check = evaluate_generalization(
             base_dev.composite_score,
             best_dev.composite_score,
@@ -1412,6 +1662,7 @@ def build_external_target_workflow(
             "arbitration_traces": list(state.get("arbitration_traces", [])),
             "usage_summary": usage_dict,
             "dev_significance": dev_significance,
+            "holdout_significance": holdout_significance,
             "generalization_check": generalization_check,
             "holdout_provenance": state.get("holdout_provenance"),
             "approval_status": "pending",

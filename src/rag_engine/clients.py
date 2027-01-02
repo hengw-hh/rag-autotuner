@@ -32,7 +32,11 @@ from tenacity import (
     wait_exponential,
 )
 
-from src.rag_engine.usage import record_judge_parse_error, record_usage
+from src.rag_engine.usage import (
+    check_budget_before_call,
+    record_judge_parse_error,
+    record_usage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +119,70 @@ _STOPWORDS = {
 
 _CODE_TOKEN_RE = re.compile(r"\b[A-Z]{2,}_[A-Z0-9_]+\b")
 _WORD_RE = re.compile(r"[A-Za-z0-9_./:-]+")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+_ABSTAIN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"insufficient\s+evidence\s+in\s+(the\s+)?knowledge\s+base", re.IGNORECASE),
+    re.compile(
+        r"(cannot|can't|unable\s+to)\s+(find\s+sufficiently\s+grounded\s+evidence|"
+        r"answer\s+(this|the)\s+question)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(information|evidence)\s+(is\s+)?not\s+(found|available|provided|mentioned)\s+"
+        r"in\s+(the\s+)?(enterprise\s+)?(knowledge\s+base|provided\s+context|documentation)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(does|do)\s+not\s+contain\s+(enough|sufficient)\s+(information|evidence)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"no\s+relevant\s+(information|evidence|documentation)\s+"
+        r"(was\s+)?(found|retrieved|provided|available)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"i\s+(do\s+not|don't)\s+have\s+enough\s+(information|evidence)", re.IGNORECASE),
+    re.compile(
+        r"(知识库中?(未找到|没有|未提及|暂无)|证据不足|无法回答|未提供相关信息|"
+        r"上下文中?(未提及|没有相关)|没有足够的信息)"
+    ),
+)
+
+
+def is_abstention_response(answer: str) -> bool:
+    """Detect structured JSON or multi-form English/Chinese abstention responses."""
+    text = (answer or "").strip()
+    if not text:
+        return False
+    if text.lower().startswith(ABSTAIN_PREFIX.lower()):
+        return True
+
+    # Support structured JSON abstention payloads (e.g. {"abstained": true} / {"status": "abstain"})
+    cleaned_json = text
+    if cleaned_json.startswith("```"):
+        lines = [ln for ln in cleaned_json.splitlines() if not ln.strip().startswith("```")]
+        cleaned_json = "\n".join(lines).strip()
+    if cleaned_json.startswith("{") and cleaned_json.endswith("}"):
+        try:
+            parsed = json.loads(cleaned_json)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            if parsed.get("abstained") is True or parsed.get("abstain") is True:
+                return True
+            if parsed.get("answerable") is False:
+                return True
+            status_val = str(parsed.get("status", "")).strip().lower()
+            if status_val in {"abstain", "abstained", "insufficient_evidence", "unanswerable"}:
+                return True
+            inner_ans = parsed.get("answer")
+            if isinstance(inner_ans, str) and inner_ans.strip():
+                text = inner_ans.strip()
+                if text.lower().startswith(ABSTAIN_PREFIX.lower()):
+                    return True
+
+    return any(pat.search(text) for pat in _ABSTAIN_PATTERNS)
 
 
 def is_mock_mode() -> bool:
@@ -130,7 +198,7 @@ def estimate_tokens(text: str) -> int:
 
 
 def tokenize_for_bm25(text: str) -> list[str]:
-    """Tokenize preserving technical identifiers, error codes, flags, and dotted keys."""
+    """Tokenize preserving English words, technical error codes, and CJK bigrams."""
     raw_tokens = _WORD_RE.findall(text.lower())
     tokens: list[str] = []
     for tok in raw_tokens:
@@ -150,11 +218,19 @@ def tokenize_for_bm25(text: str) -> list[str]:
                 for part in re.split(r"[_.\-/]+", clean):
                     if len(part) >= 2 and part not in _STOPWORDS and part != clean:
                         tokens.append(part)
+
+    # CJK bigram tokenization so Chinese/Japanese queries and docs match cleanly in BM25
+    for run in _CJK_RUN_RE.findall(text):
+        if len(run) == 1:
+            tokens.append(run)
+        else:
+            for idx in range(len(run) - 1):
+                tokens.append(run[idx : idx + 2])
     return tokens
 
 
 def _semantic_tokens(text: str) -> list[str]:
-    """Semantic tokenizer for mock dense vectors: captures prose concepts, dilutes exact codes."""
+    """Semantic tokenizer for mock dense vectors: captures prose concepts + CJK bigrams."""
     raw = re.findall(r"[a-zA-Z]{3,}", text)
     out: list[str] = []
     for w in raw:
@@ -164,6 +240,12 @@ def _semantic_tokens(text: str) -> list[str]:
         lw = w.lower()
         if lw not in _STOPWORDS:
             out.append(lw)
+    for run in _CJK_RUN_RE.findall(text):
+        if len(run) == 1:
+            out.append(run)
+        else:
+            for idx in range(len(run) - 1):
+                out.append(run[idx : idx + 2])
     return out
 
 
@@ -398,6 +480,7 @@ class ModelClients:
         if not texts:
             return []
         est_tokens = sum(estimate_tokens(t) for t in texts)
+        check_budget_before_call("embedding", estimated_prompt_tokens=est_tokens)
         if self.mock_mode:
             record_usage("embedding", calls=1, prompt_tokens=est_tokens, is_local=True)
             return [_deterministic_embed(t) for t in texts]
@@ -425,6 +508,7 @@ class ModelClients:
         if not documents:
             return []
         est_tokens = estimate_tokens(query) + sum(estimate_tokens(d) for d in documents)
+        check_budget_before_call("rerank", estimated_prompt_tokens=est_tokens)
         if self.mock_mode:
             record_usage("rerank", calls=1, prompt_tokens=est_tokens, is_local=True)
             return [_mock_rerank_score(query, doc) for doc in documents]
@@ -461,6 +545,12 @@ class ModelClients:
 
     def rewrite_query(self, query: str) -> CompletionOutput:
         """Rewrite/expand a user query to improve technical terminology recall."""
+        est_prompt = estimate_tokens(query) + 38
+        check_budget_before_call(
+            "query_rewrite",
+            estimated_prompt_tokens=est_prompt,
+            estimated_completion_tokens=estimate_tokens(query),
+        )
         if self.mock_mode:
             additions: list[str] = []
             lower_q = query.lower()
@@ -516,12 +606,32 @@ class ModelClients:
             completion_tokens=c_tok,
         )
 
-    def generate_answer(self, query: str, context_blocks: list[str]) -> CompletionOutput:
+    def generate_answer(
+        self,
+        query: str,
+        context_blocks: list[str],
+        *,
+        max_tokens: int | None = None,
+    ) -> CompletionOutput:
         """Generate a grounded answer strictly from retrieved context blocks."""
+        resolved_max_tokens = (
+            max(64, int(os.getenv("LLM_MAX_TOKENS", "512")))
+            if max_tokens is None
+            else max(1, int(max_tokens))
+        )
         joined_context = "\n\n---\n\n".join(context_blocks)
+        est_prompt = 90 + estimate_tokens(query) + estimate_tokens(joined_context)
+        check_budget_before_call(
+            "rag_generation",
+            estimated_prompt_tokens=est_prompt,
+            estimated_completion_tokens=min(resolved_max_tokens, 128),
+        )
         if self.mock_mode:
             answer = self._mock_grounded_answer(query, context_blocks)
-            prompt_tokens = 90 + estimate_tokens(query) + estimate_tokens(joined_context)
+            max_chars = resolved_max_tokens * 4
+            if len(answer) > max_chars:
+                answer = answer[:max_chars].rstrip()
+            prompt_tokens = est_prompt
             completion_tokens = estimate_tokens(answer)
             record_usage(
                 "rag_generation",
@@ -547,6 +657,7 @@ class ModelClients:
             lambda: client.chat.completions.create(
                 model=self.llm_model,
                 temperature=0.0,
+                max_tokens=resolved_max_tokens,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -649,6 +760,11 @@ class ModelClients:
             + estimate_tokens(expected_text)
         )
         if self.mock_mode:
+            check_budget_before_call(
+                "faithfulness_judge",
+                estimated_prompt_tokens=est_prompt,
+                estimated_completion_tokens=18,
+            )
             record_usage(
                 "faithfulness_judge",
                 calls=1,
@@ -672,6 +788,12 @@ class ModelClients:
             return 0.0
         if not context_blocks or not answer.strip():
             return 0.0
+
+        check_budget_before_call(
+            "faithfulness_judge",
+            estimated_prompt_tokens=est_prompt,
+            estimated_completion_tokens=48,
+        )
 
         client = self._get_async_openai()
         has_expected = bool(expected_text)
@@ -803,6 +925,12 @@ class ModelClients:
 
     def structured_chat(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
         """Generic JSON-mode LLM call for real-mode multi-agent reasoning."""
+        est_prompt = estimate_tokens(system_prompt) + estimate_tokens(user_prompt)
+        check_budget_before_call(
+            "multi_agent_reasoning",
+            estimated_prompt_tokens=est_prompt,
+            estimated_completion_tokens=128,
+        )
         if self.mock_mode:
             return {}
         client = self._get_sync_openai()
@@ -841,6 +969,11 @@ class ModelClients:
     def examiner_structured_chat(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
         """JSON-mode LLM call for independent Blind Examiner Holdout generation."""
         est_prompt = estimate_tokens(system_prompt) + estimate_tokens(user_prompt)
+        check_budget_before_call(
+            "holdout_examiner",
+            estimated_prompt_tokens=est_prompt,
+            estimated_completion_tokens=64,
+        )
         if self.mock_mode:
             record_usage(
                 "holdout_examiner",

@@ -169,6 +169,7 @@ class ExternalQueryTrace(BaseModel):
     term_coverage: float = 0.0
     hit_success: bool = False
     mrr: float = 0.0
+    ndcg_at_k: float = 0.0
     false_positive: bool = False
     top_raw_vector_score: float = 0.0
     top_raw_doc_id: str = ""
@@ -193,6 +194,7 @@ class ExternalEvalMetrics(BaseModel):
     hit_rate: float
     term_coverage: float
     mrr: float
+    ndcg_at_k: float = 0.0
     abstain_accuracy: float
     false_positive_rate: float
     faithfulness: float | None = None
@@ -221,6 +223,54 @@ class OptimizationRecommendation(BaseModel):
     root_cause: str
     recommended_change: str
     measured_impact: str
+
+
+def compute_external_ndcg_at_k(
+    sample: ExternalQuerySample,
+    hits: list[TargetQueryHit],
+) -> float:
+    """Compute real nDCG@K from ranked retrieval hits using expected_doc_ids or expected_terms."""
+    if sample.category == "negative":
+        return 0.0 if hits else 1.0
+
+    # Deduplicate hits by doc_id preserving rank order
+    seen_docs: set[str] = set()
+    unique_hits: list[TargetQueryHit] = []
+    for h in hits:
+        if h.doc_id not in seen_docs:
+            seen_docs.add(h.doc_id)
+            unique_hits.append(h)
+
+    if sample.expected_doc_ids and not sample.expected_terms:
+        expected_set = set(sample.expected_doc_ids)
+        dcg = 0.0
+        for rank, h in enumerate(unique_hits, start=1):
+            if h.doc_id in expected_set:
+                dcg += 1.0 / math.log2(rank + 1)
+        if dcg == 0.0:
+            return 0.0
+        idcg = sum(1.0 / math.log2(rank + 1) for rank in range(1, len(expected_set) + 1))
+        return round(min(1.0, dcg / idcg), 4) if idcg > 0.0 else 0.0
+
+    if sample.expected_terms:
+        # Marginal term coverage gain discounted by rank, normalized against ideal rank-1 coverage
+        expected_lower = [t.lower() for t in sample.expected_terms if t.strip()]
+        if not expected_lower:
+            return 0.0
+        covered: set[str] = set()
+        dcg = 0.0
+        for rank, h in enumerate(unique_hits, start=1):
+            blob = f"{h.title} {h.content}".lower()
+            newly_hit = [t for t in expected_lower if t not in covered and t in blob]
+            if newly_hit:
+                covered.update(newly_hit)
+                dcg += len(newly_hit) / math.log2(rank + 1)
+        if dcg == 0.0:
+            return 0.0
+        idcg = float(len(expected_lower)) / math.log2(2)
+        return round(min(1.0, dcg / idcg), 4) if idcg > 0.0 else 0.0
+
+    return 0.0
 
 
 def build_safe_fts_query(raw: str) -> str:

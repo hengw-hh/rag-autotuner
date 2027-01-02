@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
+import os
 import threading
 import uuid
 from collections.abc import AsyncGenerator
@@ -33,7 +35,7 @@ from src.graph.workflow import (
     create_sqlite_checkpointer,
 )
 from src.rag_engine.clients import is_mock_mode
-from src.rag_engine.usage import UsageTracker, usage_scope
+from src.rag_engine.usage import RunCancelledException, UsageTracker, usage_scope
 from src.reporter.generator import render_markdown_report
 from src.schemas.config import RAGConfig
 from src.schemas.report import ComparisonReport, HoldoutMode
@@ -119,6 +121,8 @@ class RunRecord:
     usage_tracker: UsageTracker = field(
         default_factory=lambda: UsageTracker(mock_mode=is_mock_mode())
     )
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    future: concurrent.futures.Future[Any] | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def resolve_usage(self) -> dict[str, Any]:
@@ -139,6 +143,7 @@ class RunManager:
         checkpoint_db: Path = DEFAULT_CHECKPOINT_DB,
         report_dir: Path = Path("reports"),
         output_config_path: Path = Path("configs/tuned.yaml"),
+        max_workers: int | None = None,
     ) -> None:
         self.checkpoint_db = checkpoint_db
         self.report_dir = Path(report_dir)
@@ -160,6 +165,14 @@ class RunManager:
             self.run_store.get_latest_best_configs()
         )
         self._global_lock = threading.Lock()
+        resolved_workers = (
+            int(os.getenv("RUN_MAX_WORKERS", "4")) if max_workers is None else int(max_workers)
+        )
+        self.max_workers = max(1, resolved_workers)
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix="rag-autotuner-run",
+        )
 
     def _get_approval_lock(self, thread_id: str) -> threading.Lock:
         with self._global_lock:
@@ -170,7 +183,17 @@ class RunManager:
             return lock
 
     def close(self) -> None:
-        """Close SQLite connections owned by this manager."""
+        """Shut down bounded executor, close target pools, and close SQLite connections."""
+        for record in list(self._runs.values()):
+            record.cancel_event.set()
+        self._executor.shutdown(wait=False, cancel_futures=True)
+        for adapter in list(getattr(self.registry, "_adapters", {}).values()):
+            close_fn = getattr(adapter, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
         self.run_store.close()
         conn = getattr(self.checkpointer, "conn", None)
         if conn is not None:
@@ -242,10 +265,12 @@ class RunManager:
         adapter, workflow = self._get_workflow_for_target(req.target_id)
         thread_id = req.thread_id or f"run-{uuid.uuid4().hex[:8]}"
 
+        cancel_event = threading.Event()
         tracker = UsageTracker(
             mock_mode=is_mock_mode(),
             max_budget_usd=req.max_budget_usd,
             max_total_tokens=req.max_total_tokens,
+            cancel_event=cancel_event,
         )
         with self._global_lock:
             if thread_id in self._runs or self.run_store.get_run(thread_id) is not None:
@@ -260,6 +285,7 @@ class RunManager:
                 max_budget_usd=tracker.max_budget_usd,
                 max_total_tokens=tracker.max_total_tokens,
                 usage_tracker=tracker,
+                cancel_event=cancel_event,
             )
             self._runs[thread_id] = record
         self._persist_record(record)
@@ -335,13 +361,63 @@ class RunManager:
             },
         )
 
-        worker = threading.Thread(
-            target=self._execute_until_interrupt,
-            args=(record, initial_state),
-            daemon=True,
+        future = self._executor.submit(
+            self._execute_until_interrupt,
+            record,
+            initial_state,
         )
-        worker.start()
+        with record.lock:
+            record.future = future
         return record
+
+    def cancel_run(self, thread_id: str) -> dict[str, Any]:
+        """Request cooperative cancellation of a queued, running, or awaiting_approval run."""
+        record = self.get_run(thread_id)
+        with record.lock:
+            if record.status in {"approved", "rejected", "completed", "failed"}:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Run {thread_id} is already finalized (status={record.status})",
+                )
+            if record.status == "cancelled":
+                return {
+                    "thread_id": thread_id,
+                    "target_id": record.target_id,
+                    "status": "cancelled",
+                    "stop_reason": record.stop_reason or "Cancelled by user request.",
+                }
+            record.cancel_event.set()
+            if record.future is not None:
+                record.future.cancel()
+            record.status = "cancelled"
+            record.stop_reason = "Cancelled by user request."
+            record.done_initial = True
+
+        self._persist_record(record)
+        self.run_store.record_audit_event(
+            event_type="run_cancelled",
+            actor="api",
+            thread_id=thread_id,
+            target_id=record.target_id,
+            decision="cancelled",
+            details={"stop_reason": record.stop_reason},
+        )
+        self._append_event(
+            record,
+            "run_cancelled",
+            {
+                "thread_id": thread_id,
+                "target_id": record.target_id,
+                "status": "cancelled",
+                "stop_reason": record.stop_reason,
+            },
+        )
+        return {
+            "thread_id": thread_id,
+            "target_id": record.target_id,
+            "status": "cancelled",
+            "stop_reason": record.stop_reason,
+        }
 
     def _summarize_node_output(self, node_name: str, update: Any) -> dict[str, Any]:
         if not isinstance(update, dict):
@@ -421,21 +497,38 @@ class RunManager:
 
     def _execute_until_interrupt(self, record: RunRecord, initial_state: dict[str, Any]) -> None:
         config = {"configurable": {"thread_id": record.thread_id}}
+        if record.cancel_event.is_set():
+            with record.lock:
+                record.status = "cancelled"
+                record.stop_reason = record.stop_reason or "Cancelled by user request."
+                record.done_initial = True
+            self._persist_record(record)
+            return
         try:
             with usage_scope(record.usage_tracker):
                 for chunk in record.workflow.stream(
                     initial_state, config=config, stream_mode="updates"
                 ):
+                    if record.cancel_event.is_set():
+                        raise RunCancelledException("Cancelled by user request.")
                     for node_name, update in chunk.items():
                         if node_name == "__interrupt__":
                             continue
                         summary = self._summarize_node_output(node_name, update)
                         self._append_event(record, "node_progress", summary)
 
+            if record.cancel_event.is_set():
+                raise RunCancelledException("Cancelled by user request.")
+
             snapshot = record.workflow.get_state(config)
             values = snapshot.values
             usage_summary = record.usage_tracker.summary().model_dump(mode="json")
             with record.lock:
+                if record.cancel_event.is_set():
+                    record.status = "cancelled"
+                    record.stop_reason = record.stop_reason or "Cancelled by user request."
+                    record.done_initial = True
+                    return
                 rep_data = values.get("report_data")
                 if isinstance(rep_data, dict):
                     rep_data = {**rep_data, "usage_summary": usage_summary}
@@ -473,7 +566,20 @@ class RunManager:
                         }
                     )
                 record.done_initial = True
+        except RunCancelledException:
+            with record.lock:
+                record.status = "cancelled"
+                record.stop_reason = record.stop_reason or "Cancelled by user request."
+                record.done_initial = True
+            self._persist_record(record)
         except Exception as exc:  # pragma: no cover - defensive runtime capture
+            if record.cancel_event.is_set():
+                with record.lock:
+                    record.status = "cancelled"
+                    record.stop_reason = record.stop_reason or "Cancelled by user request."
+                    record.done_initial = True
+                self._persist_record(record)
+                return
             with record.lock:
                 record.status = "failed"
                 record.error = str(exc)
@@ -858,6 +964,7 @@ class RunManager:
                 "best_holdout_metrics": rep.get("best_holdout_metrics") or {},
                 "best_config": rep.get("best_config") or {},
                 "dev_significance": rep.get("dev_significance"),
+                "holdout_significance": rep.get("holdout_significance"),
                 "generalization_check": rep.get("generalization_check"),
                 "total_tokens": int(usage.get("total_tokens", 0)),
                 "estimated_cost_usd": float(usage.get("estimated_cost_usd", 0.0)),
@@ -929,7 +1036,14 @@ class RunManager:
                 yield f"event: {event_name}\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
 
             if exhausted:
-                if status in {"awaiting_approval", "approved", "rejected", "completed", "failed"}:
+                if status in {
+                    "awaiting_approval",
+                    "approved",
+                    "rejected",
+                    "completed",
+                    "failed",
+                    "cancelled",
+                }:
                     break
             await asyncio.sleep(0.05)
 
@@ -948,12 +1062,26 @@ def _render_external_markdown(payload: dict[str, Any]) -> str:
     ]
     sig = rep.get("dev_significance")
     if isinstance(sig, dict):
+        adj_txt = (
+            f", adj_p=`{float(sig['adjusted_p_value']):.4f}` (m={sig.get('num_candidates', 1)})"
+            if sig.get("adjusted_p_value") is not None and int(sig.get("num_candidates", 1)) > 1
+            else ""
+        )
         lines.append(
             f"- Dev Paired Significance: `{sig.get('verdict')}` | "
             f"95% CI=`[{float(sig.get('ci_low', 0.0)):+.4f}, "
             f"{float(sig.get('ci_high', 0.0)):+.4f}]`, "
-            f"p=`{float(sig.get('p_value', 1.0)):.4f}`, "
+            f"p=`{float(sig.get('p_value', 1.0)):.4f}`{adj_txt}, "
             f"W/L/T=`{sig.get('wins', 0)}/{sig.get('losses', 0)}/{sig.get('ties', 0)}`"
+        )
+    hsig = rep.get("holdout_significance")
+    if isinstance(hsig, dict):
+        lines.append(
+            f"- Holdout Paired Significance: `{hsig.get('verdict')}` | "
+            f"95% CI=`[{float(hsig.get('ci_low', 0.0)):+.4f}, "
+            f"{float(hsig.get('ci_high', 0.0)):+.4f}]`, "
+            f"p=`{float(hsig.get('p_value', 1.0)):.4f}`, "
+            f"W/L/T=`{hsig.get('wins', 0)}/{hsig.get('losses', 0)}/{hsig.get('ties', 0)}`"
         )
     gen = rep.get("generalization_check")
     if isinstance(gen, dict):
@@ -1192,6 +1320,10 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> dict[str, Any]:
         return get_manager().approve_run(thread_id, req, idempotency_key=idempotency_key)
+
+    @app.post("/runs/{thread_id}/cancel", dependencies=[Depends(require_api_auth)])
+    def cancel_run(thread_id: str) -> dict[str, Any]:
+        return get_manager().cancel_run(thread_id)
 
     @app.get("/audit-logs", dependencies=[Depends(require_api_auth)])
     def list_audit_logs(

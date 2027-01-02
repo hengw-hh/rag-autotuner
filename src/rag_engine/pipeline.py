@@ -12,6 +12,7 @@ from src.rag_engine.clients import (
     ModelClients,
     estimate_tokens,
     get_model_clients,
+    is_abstention_response,
 )
 from src.rag_engine.indexer import ChunkRecord, DualIndexStore, get_index_store
 from src.schemas.config import RAGConfig
@@ -189,7 +190,7 @@ class RAGPipeline:
         else:
             gen_out = self.clients.generate_answer(query, context_blocks)
             answer = gen_out.text
-            abstained = answer.startswith(ABSTAIN_PREFIX)
+            abstained = is_abstention_response(answer)
             total_prompt_tokens += gen_out.prompt_tokens
             total_completion_tokens += gen_out.completion_tokens
 

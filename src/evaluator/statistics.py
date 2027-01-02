@@ -8,20 +8,39 @@ from typing import Literal
 from src.schemas.report import GeneralizationCheck, PairedSignificanceReport
 
 
+def holm_bonferroni_adjust(p_values: list[float]) -> list[float]:
+    """Apply Holm-Bonferroni step-down multiple-testing correction to a list of p-values."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(float(p) for p in p_values), key=lambda pair: pair[1])
+    adjusted = [0.0] * m
+    running_max = 0.0
+    for rank, (orig_idx, raw_p) in enumerate(indexed):
+        factor = m - rank
+        val = min(1.0, max(0.0, raw_p) * factor)
+        running_max = max(running_max, val)
+        adjusted[orig_idx] = round(min(1.0, running_max), 4)
+    return adjusted
+
+
 def compute_paired_significance(
     baseline_scores: list[float],
     candidate_scores: list[float],
     *,
     n_bootstrap: int = 1000,
     seed: int = 42,
+    num_candidates: int = 1,
+    alpha: float = 0.05,
 ) -> PairedSignificanceReport:
-    """Compute paired bootstrap 95% CI, win/loss/tie counts, and two-sided sign-flip p-value."""
+    """Compute paired bootstrap 95% CI, win/loss/tie counts, and Holm-Bonferroni p-value."""
     if len(baseline_scores) != len(candidate_scores):
         raise ValueError(
             f"baseline_scores ({len(baseline_scores)}) and candidate_scores "
             f"({len(candidate_scores)}) must have equal length."
         )
 
+    m = max(1, int(num_candidates))
     n = len(baseline_scores)
     if n == 0:
         return PairedSignificanceReport(
@@ -30,6 +49,8 @@ def compute_paired_significance(
             ci_low=0.0,
             ci_high=0.0,
             p_value=1.0,
+            adjusted_p_value=1.0,
+            num_candidates=m,
             wins=0,
             losses=0,
             ties=0,
@@ -55,6 +76,8 @@ def compute_paired_significance(
             ci_low=mean_r,
             ci_high=mean_r,
             p_value=1.0,
+            adjusted_p_value=1.0,
+            num_candidates=m,
             wins=wins,
             losses=losses,
             ties=ties,
@@ -99,19 +122,23 @@ def compute_paired_significance(
     ci_low_r = round(ci_low, 4)
     ci_high_r = round(ci_high, 4)
     p_val_r = round(max(0.0, min(1.0, p_value)), 4)
+    # Holm-Bonferroni top-ranked adjustment across m evaluated candidates (mitigates Winner's Curse)
+    adj_p_r = round(min(1.0, max(0.0, p_value) * m), 4)
+    effective_p = adj_p_r if m > 1 else p_val_r
 
     verdict: Literal["significant_gain", "inconclusive", "regression"]
-    if mean_r > 0 and ci_low_r > 0:
+    if mean_r > 0 and ci_low_r > 0 and effective_p < alpha:
         verdict = "significant_gain"
-    elif mean_r < 0 and ci_high_r < 0:
+    elif mean_r < 0 and ci_high_r < 0 and effective_p < alpha:
         verdict = "regression"
     else:
         verdict = "inconclusive"
 
     significant = verdict == "significant_gain"
+    adj_clause = f", adj_p={adj_p_r:.4f} (m={m})" if m > 1 else ""
     summary = (
         f"Paired delta {mean_r:+.4f} (95% CI [{ci_low_r:+.4f}, {ci_high_r:+.4f}], "
-        f"p={p_val_r:.4f}, W/L/T={wins}/{losses}/{ties}, n={n}) -> {verdict}."
+        f"p={p_val_r:.4f}{adj_clause}, W/L/T={wins}/{losses}/{ties}, n={n}) -> {verdict}."
     )
     return PairedSignificanceReport(
         sample_count=n,
@@ -119,6 +146,8 @@ def compute_paired_significance(
         ci_low=ci_low_r,
         ci_high=ci_high_r,
         p_value=p_val_r,
+        adjusted_p_value=adj_p_r,
+        num_candidates=m,
         wins=wins,
         losses=losses,
         ties=ties,
